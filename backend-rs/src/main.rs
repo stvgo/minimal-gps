@@ -2,13 +2,14 @@ mod cache;
 mod geo;
 mod google_maps;
 mod llm_advisor;
+mod map_tiles;
 mod mapbox_fallback;
 mod models;
 mod route_intelligence;
 
 use axum::{
     body::Body,
-    extract::{Query, State},
+    extract::{Path, Query, RawQuery, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -18,6 +19,7 @@ use cache::{places_cache_key, routes_cache_key, TtlCache};
 use geo::{fnv1a_64_hex, polyline_overlap_ratio};
 use google_maps::GoogleMapsConfig;
 use llm_advisor::LlmConfig;
+use map_tiles::{MapServiceError, MapTileManager};
 use models::{
     PlaceItem, PlacesQuery, PlacesResponse, Point, RecordTripRequest, RouteBundle, RouteEnvelope,
     RouteOptionsEnvelope, RouteRequest,
@@ -25,7 +27,7 @@ use models::{
 use route_intelligence::{
     colombia_hour_from_ms, current_epoch_ms, synthesize_learned_route_bundle, RouteMemoryStore,
 };
-use std::{env, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::HashMap, env, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tower_http::cors::CorsLayer;
 use tracing::{error, info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
@@ -43,6 +45,7 @@ struct AppState {
     route_cache_ttl: Duration,
     traffic_refresh_ttl: Duration,
     memory: Arc<RouteMemoryStore>,
+    map_tiles: Arc<MapTileManager>,
 }
 
 impl AppState {
@@ -95,6 +98,7 @@ async fn main() {
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("data"));
     let memory = Arc::new(RouteMemoryStore::load_or_new(data_dir.join("learned_routes.json")));
+    let map_tiles = Arc::new(MapTileManager::new(data_dir.join("map-tiles")));
 
     let route_cache_ttl_secs: u64 = env::var("MOTO_ROUTE_CACHE_TTL_SECS")
         .ok()
@@ -126,6 +130,7 @@ async fn main() {
         route_cache_ttl: Duration::from_secs(route_cache_ttl_secs),
         traffic_refresh_ttl: Duration::from_secs(traffic_refresh_ttl_secs),
         memory,
+        map_tiles,
     });
 
     let app = build_router(state);
@@ -174,6 +179,8 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/routes", post(single_route))
         .route("/v1/trips/record", post(record_trip))
         .route("/v1/trips/learned", get(list_learned_trips))
+        .route("/v1/map/tiles/:z/:x/:y", get(get_map_tile))
+        .route("/v1/map/cities", get(search_map_cities))
         .route("/moto-gps.apk", get(serve_apk))
         .route("/app-debug.apk", get(serve_apk))
         .layer(CorsLayer::permissive())
@@ -219,6 +226,8 @@ async fn root_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             <div><strong>POST</strong> /v1/routes - Ruta activa / refresco protegido</div>
             <div><strong>POST</strong> /v1/trips/record - Guardar traza real del viaje</div>
             <div><strong>GET</strong> /v1/trips/learned - Ver rutas y atajos aprendidos</div>
+            <div><strong>GET</strong> /v1/map/tiles/15/{{x}}/{{y}} - Bloques vectoriales OSM</div>
+            <div><strong>GET</strong> /v1/map/cities - Búsqueda de ciudades offline</div>
             <div><strong>GET</strong> /moto-gps.apk - Descarga del APK Android</div>
         </div>
         <a class="btn" href="/moto-gps.apk">Descargar App Android (APK)</a>
@@ -263,11 +272,15 @@ async fn healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             "route_traffic": ready,
             "road_speed_limits": false,
             "traffic_light_countdown": false,
-            "surrounding_map": false,
-            "map_city_search": ready,
+            "surrounding_map": true,
+            "map_city_search": true,
             "learned_routes": true
         },
-        "map_source": { "enabled": false }
+        "map_source": {
+            "enabled": true,
+            "provider": "openstreetmap-overpass",
+            "cache_dir": state.map_tiles.disk_dir().display().to_string()
+        }
     }))
 }
 
@@ -753,6 +766,63 @@ async fn serve_apk(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     (StatusCode::OK, headers, body).into_response()
 }
 
+fn map_error_response(err: MapServiceError) -> Response {
+    let status = StatusCode::from_u16(err.status_code).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+    let body = Json(serde_json::json!({
+        "protocol_version": 1,
+        "error": {
+            "code": err.code,
+            "message": err.message,
+            "retryable": err.retryable,
+        }
+    }));
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        ([(header::RETRY_AFTER, "5")], (status, body)).into_response()
+    } else {
+        (status, body).into_response()
+    }
+}
+
+async fn get_map_tile(
+    State(state): State<Arc<AppState>>,
+    Path((z, x, y)): Path<(i32, i32, i32)>,
+    RawQuery(raw_query): RawQuery,
+) -> Response {
+    if raw_query.is_some() {
+        return map_error_response(MapServiceError {
+            status_code: 400,
+            code: "INVALID_REQUEST",
+            message: "map tiles do not accept query parameters".into(),
+            retryable: false,
+        });
+    }
+
+    match state.map_tiles.get_tile(&state.http_client, z, x, y).await {
+        Ok(tile_doc) => (StatusCode::OK, Json(tile_doc.as_ref().clone())).into_response(),
+        Err(err) => map_error_response(err),
+    }
+}
+
+async fn search_map_cities(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if params.keys().any(|k| k != "keywords") {
+        return map_error_response(MapServiceError {
+            status_code: 400,
+            code: "INVALID_REQUEST",
+            message: "city search accepts only keywords".into(),
+            retryable: false,
+        });
+    }
+
+    let keywords = params.get("keywords").map(String::as_str).unwrap_or("");
+    match state.map_tiles.search_cities(&state.http_client, keywords).await {
+        Ok(payload) => (StatusCode::OK, Json(payload)).into_response(),
+        Err(err) => map_error_response(err),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1009,11 +1079,13 @@ mod tests {
 
     #[tokio::test]
     async fn http_endpoints_record_and_serve_learned_routes() {
-        let temp_path = std::env::temp_dir().join(format!(
-            "moto_http_test_{}.json",
+        let temp_dir = std::env::temp_dir().join(format!(
+            "moto_http_test_{}",
             current_epoch_ms()
         ));
-        let _ = std::fs::remove_file(&temp_path);
+        let temp_path = temp_dir.join("learned.json");
+        let tiles_dir = temp_dir.join("tiles");
+        let _ = std::fs::remove_dir_all(&temp_dir);
 
         let state = Arc::new(AppState {
             http_client: reqwest::Client::new(),
@@ -1027,6 +1099,7 @@ mod tests {
             route_cache_ttl: Duration::from_secs(300),
             traffic_refresh_ttl: Duration::from_secs(300),
             memory: Arc::new(RouteMemoryStore::load_or_new(temp_path.clone())),
+            map_tiles: Arc::new(MapTileManager::new(tiles_dir.clone())),
         });
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1049,6 +1122,40 @@ mod tests {
             .unwrap();
         assert_eq!(health["status"], "ok");
         assert_eq!(health["capabilities"]["learned_routes"], true);
+        assert_eq!(health["capabilities"]["surrounding_map"], true);
+        assert_eq!(health["capabilities"]["map_city_search"], true);
+
+        // Pre-seed a tile on disk and verify /v1/map/tiles/15/{x}/{y} serves & validates strictly
+        std::fs::create_dir_all(&tiles_dir).unwrap();
+        std::fs::write(
+            tiles_dir.join("15-27044-12792.json"),
+            r#"{"schema_version":1,"coordinate_system":"GCJ-02","tile":{"z":15,"x":27044,"y":12792},"roads":[],"buildings":[],"source":{"provider":"test","licence":"ODbL-1.0","attribution_url":"https://www.openstreetmap.org/copyright","retrieved_at":"2026-11-28T00:00:00Z"}}"#,
+        )
+        .unwrap();
+        let tile_ok = client
+            .get(format!("{base}/v1/map/tiles/15/27044/12792"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tile_ok.status(), StatusCode::OK);
+        let tile_bad_zoom = client
+            .get(format!("{base}/v1/map/tiles/14/27044/12792"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tile_bad_zoom.status(), StatusCode::BAD_REQUEST);
+        let tile_bad_query = client
+            .get(format!("{base}/v1/map/tiles/15/27044/12792?url=evil"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tile_bad_query.status(), StatusCode::BAD_REQUEST);
+        let city_bad_kw = client
+            .get(format!("{base}/v1/map/cities?keywords=a"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(city_bad_kw.status(), StatusCode::BAD_REQUEST);
 
         let trip_body = serde_json::json!({
             "origin": { "coordinate_system": "WGS84", "longitude_deg": -74.080, "latitude_deg": 4.650 },
@@ -1123,6 +1230,6 @@ mod tests {
         assert_eq!(refresh_json["route"]["route_id"], route_id);
 
         server.abort();
-        let _ = std::fs::remove_file(&temp_path);
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

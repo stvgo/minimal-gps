@@ -578,6 +578,22 @@ void test_stale_location_stream_clears_displayed_speed() {
   CHECK(fixture.core.snapshot().speed_mps == 0.0F);
 }
 
+void test_stationary_gps_drift_does_not_reroute() {
+  RunningFixture fixture;
+  // Stationary rider ~45m offset (e.g. parked inside a building or indoor GPS drift):
+  // speed is 0 m/s and cross-track stays well within stationary tolerance, so NavCore
+  // must stay Navigating without triggering a recalculating loop.
+  const Wgs84Point indoor_offset{31.230800, 121.474100};
+  for (int i = 0; i < 6; ++i) {
+    const NavCommands cmds = fixture.core.handle(GnssFixReceived{
+        GnssFix{indoor_offset, 25.0F, 0.0F, 90.0F,
+                static_cast<TimestampMs>(2'000 + i * 1'000)}});
+    CHECK(cmds.empty());
+    CHECK(fixture.core.snapshot().state == NavState::Navigating);
+    CHECK(!fixture.core.snapshot().off_route);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -601,6 +617,7 @@ int main() {
   test_malformed_route_numbers_are_contained();
   test_stationary_fix_zeroes_speed_and_holds_heading();
   test_stale_location_stream_clears_displayed_speed();
+  test_stationary_gps_drift_does_not_reroute();
 
   if (failures != 0) {
     std::cerr << failures << " nav_core checks failed\n";

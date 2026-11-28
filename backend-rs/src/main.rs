@@ -16,13 +16,15 @@ use axum::{
     Json, Router,
 };
 use cache::{places_cache_key, routes_cache_key, TtlCache};
-use geo::{fnv1a_64_hex, polyline_overlap_ratio};
+use geo::{
+    fnv1a_64_hex, min_distance_to_polyline_m, point_distance_m, polyline_overlap_ratio,
+};
 use google_maps::GoogleMapsConfig;
 use llm_advisor::LlmConfig;
 use map_tiles::{MapServiceError, MapTileManager};
 use models::{
     PlaceItem, PlacesQuery, PlacesResponse, Point, RecordTripRequest, RouteBundle, RouteEnvelope,
-    RouteOptionsEnvelope, RouteRequest,
+    RouteOptionsEnvelope, RouteRequest, TrafficSegment,
 };
 use route_intelligence::{
     colombia_hour_from_ms, current_epoch_ms, synthesize_learned_route_bundle, RouteMemoryStore,
@@ -442,7 +444,8 @@ async fn compute_intelligent_routes(
 ) -> Result<Vec<RouteBundle>, String> {
     let provider_tag = state.active_provider_name();
 
-    // 1. Base API routes (cached)
+    // 1. Base API routes (cached for fresh navigation; skip stale cache on active reroute)
+    let is_reroute = req.is_reroute.unwrap_or(false);
     let base_key = routes_cache_key(
         req.origin.latitude_deg,
         req.origin.longitude_deg,
@@ -453,7 +456,12 @@ async fn compute_intelligent_routes(
     );
 
     let mut last_provider_err: Option<String> = None;
-    let base_routes = if let Some(cached) = state.routes_cache.get(&base_key).await {
+    let cached_base = if !is_reroute {
+        state.routes_cache.get(&base_key).await
+    } else {
+        None
+    };
+    let base_routes = if let Some(cached) = cached_base {
         cached
     } else {
         match fetch_provider_routes(state, &req.origin, &req.destination, &[]).await {
@@ -597,10 +605,11 @@ async fn compute_intelligent_routes(
 
     let mut result = Vec::with_capacity(ranked.len());
     for scored in ranked {
+        let anchored = anchor_route_to_origin(scored.bundle, &req.origin);
         info!(
             "Candidate {} -> dur={}s, cost={:.1}s (arterial_bonus=-{:.1}s, turns=+{:.1}s, traffic=+{:.1}s, learned=-{:.1}s, variant={})",
-            scored.bundle.route_id,
-            scored.bundle.total_duration_s,
+            anchored.route_id,
+            anchored.total_duration_s,
             scored.effective_cost_s,
             scored.arterial_bonus_s,
             scored.turn_penalty_s,
@@ -611,14 +620,57 @@ async fn compute_intelligent_routes(
         state
             .active_route_cache
             .insert(
-                scored.bundle.route_id.clone(),
-                scored.bundle.clone(),
+                anchored.route_id.clone(),
+                anchored.clone(),
                 Duration::from_secs(7_200),
             )
             .await;
-        result.push(scored.bundle);
+        result.push(anchored);
     }
     Ok(result)
+}
+
+/// Bridge small origin-to-street snapping offsets (e.g. indoor/driveway parking
+/// or preview cache jitter up to 250 m) so `NavCore` starts at `0 m` cross-track
+/// instead of repeatedly declaring an off-route reroute while stationary.
+fn anchor_route_to_origin(mut bundle: RouteBundle, origin: &Point) -> RouteBundle {
+    if bundle.polyline.is_empty() || !origin.is_valid() {
+        return bundle;
+    }
+    let min_dist = min_distance_to_polyline_m(origin, &bundle.polyline);
+    if min_dist <= 12.0 {
+        return bundle;
+    }
+    let start_gap = point_distance_m(origin, &bundle.polyline[0]);
+    if start_gap > 250.0 {
+        return bundle;
+    }
+
+    let gap_m = start_gap.round();
+    bundle
+        .polyline
+        .insert(0, Point::new(origin.longitude_deg, origin.latitude_deg));
+    bundle.total_distance_m += gap_m;
+    for maneuver in &mut bundle.maneuvers {
+        maneuver.route_offset_m += gap_m;
+    }
+    for seg in &mut bundle.traffic {
+        seg.start_offset_m += gap_m;
+        seg.end_offset_m += gap_m;
+    }
+    if gap_m > 0.0 && !bundle.traffic.is_empty() {
+        bundle.traffic.insert(
+            0,
+            TrafficSegment {
+                start_offset_m: 0.0,
+                end_offset_m: gap_m,
+                level: "free_flow".to_string(),
+            },
+        );
+    }
+    let anchor_tag = fnv1a_64_hex(&format!("{:.5},{:.5}", origin.latitude_deg, origin.longitude_deg));
+    bundle.route_id = format!("{}-{}", bundle.route_id, &anchor_tag[..6]);
+    bundle
 }
 
 async fn fetch_provider_routes(
@@ -1231,5 +1283,45 @@ mod tests {
 
         server.abort();
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn origin_anchoring_eliminates_off_route_gap() {
+        let road_start = Point::new(-74.0500, 4.6800);
+        let road_end = Point::new(-74.0500, 4.6850);
+        let parked_indoors = Point::new(-74.05045, 4.6800); // ~50m west of road centerline
+
+        let bundle = RouteBundle {
+            schema_version: 1,
+            route_id: "gm-abc".to_string(),
+            provider: "amap".to_string(),
+            coordinate_system: "GCJ-02".to_string(),
+            generated_at_ms: 1,
+            total_distance_m: 556.0,
+            total_duration_s: 60,
+            polyline: vec![road_start, road_end],
+            maneuvers: vec![Maneuver {
+                id: 1,
+                maneuver_type: "right".to_string(),
+                route_offset_m: 556.0,
+                road_name: "Cra 15".to_string(),
+                instruction: "Gira a la derecha".to_string(),
+                roundabout_exit: 0,
+            }],
+            traffic: vec![TrafficSegment {
+                start_offset_m: 0.0,
+                end_offset_m: 556.0,
+                level: "slow".to_string(),
+            }],
+        };
+
+        let anchored = anchor_route_to_origin(bundle, &parked_indoors);
+        assert!(min_distance_to_polyline_m(&parked_indoors, &anchored.polyline) < 1.0);
+        assert_eq!(anchored.polyline.len(), 3);
+        assert!(anchored.total_distance_m > 595.0);
+        assert!(anchored.maneuvers[0].route_offset_m > 595.0);
+        assert_eq!(anchored.traffic.len(), 2);
+        assert_eq!(anchored.traffic[0].start_offset_m, 0.0);
+        assert!(anchored.route_id.starts_with("gm-abc-"));
     }
 }

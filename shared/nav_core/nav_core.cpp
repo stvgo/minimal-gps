@@ -533,11 +533,19 @@ void NavCore::update_route_match(const Gcj02Point& position,
     return;
   }
 
-  if (projection.cross_track_m > config_.off_route_threshold_m) {
+  const double accuracy_slack_m = std::clamp(
+      static_cast<double>(view_.horizontal_accuracy_m) - 12.0, 0.0, 25.0);
+  const double effective_off_route_m =
+      static_cast<double>(config_.off_route_threshold_m) + accuracy_slack_m;
+  const bool is_stationary = view_.speed_mps < kStationarySpeedMps;
+  const double stationary_reroute_m = effective_off_route_m * 2.0;
+
+  if (projection.cross_track_m < config_.on_route_threshold_m) {
+    off_route_count_ = 0;
+  } else if (projection.cross_track_m > effective_off_route_m &&
+             (!is_stationary || projection.cross_track_m > stationary_reroute_m)) {
     off_route_count_ = static_cast<std::uint8_t>(std::min<int>(
         255, static_cast<int>(off_route_count_) + 1));
-  } else if (projection.cross_track_m < config_.on_route_threshold_m) {
-    off_route_count_ = 0;
   }
 
   if (off_route_count_ >= config_.off_route_confirmations) {

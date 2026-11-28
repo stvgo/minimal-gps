@@ -118,6 +118,61 @@ final class AmapGatewayRouteProvider: NavigationRouteProviding, @unchecked Senda
         }
         return Array(routes)
     }
+
+    func recordTrip(_ payload: RecordedTripPayload) async {
+        let endpoint = baseURL.appending(path: "v1/trips/record")
+        guard endpoint.scheme == "https" || endpoint.host == "127.0.0.1" || endpoint.host == "localhost" else {
+            return
+        }
+        var urlRequest = URLRequest(url: endpoint)
+        urlRequest.httpMethod = "POST"
+        urlRequest.timeoutInterval = 10
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Accept")
+        guard let body = try? encoder.encode(payload) else { return }
+        urlRequest.httpBody = body
+        _ = try? await session.data(for: urlRequest)
+    }
+}
+
+struct RecordedTripTrackPoint: Encodable, Sendable {
+    let longitudeDeg: Double
+    let latitudeDeg: Double
+    let speedMps: Double?
+    let timestampMs: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case longitudeDeg = "longitude_deg"
+        case latitudeDeg = "latitude_deg"
+        case speedMps = "speed_mps"
+        case timestampMs = "timestamp_ms"
+    }
+}
+
+struct RecordedTripPayload: Encodable, Sendable {
+    let origin: WGS84Point
+    let destination: WGS84Point
+    let destinationName: String?
+    let recommendedRouteID: String?
+    let recommendedDurationS: UInt32?
+    let actualDurationS: UInt32
+    let deviated: Bool
+    let startedAtMs: UInt64
+    let endedAtMs: UInt64
+    let points: [RecordedTripTrackPoint]
+
+    enum CodingKeys: String, CodingKey {
+        case origin
+        case destination
+        case destinationName = "destination_name"
+        case recommendedRouteID = "recommended_route_id"
+        case recommendedDurationS = "recommended_duration_s"
+        case actualDurationS = "actual_duration_s"
+        case deviated
+        case startedAtMs = "started_at_ms"
+        case endedAtMs = "ended_at_ms"
+        case points
+    }
 }
 
 private struct RouteOptionsEnvelope: Decodable {

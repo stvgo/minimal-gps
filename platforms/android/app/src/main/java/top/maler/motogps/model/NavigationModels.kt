@@ -143,3 +143,25 @@ data class GatewayFailureEnvelope(val error: GatewayFailure)
 
 @Serializable
 data class GatewayFailure(val code: String, val message: String)
+
+@Serializable
+data class RecordedTripTrackPoint(
+    @SerialName("longitude_deg") val longitudeDeg: Double,
+    @SerialName("latitude_deg") val latitudeDeg: Double,
+    @SerialName("speed_mps") val speedMps: Double? = null,
+    @SerialName("timestamp_ms") val timestampMs: Long,
+)
+
+@Serializable
+data class RecordedTripPayload(
+    val origin: WGS84Point,
+    val destination: WGS84Point,
+    @SerialName("destination_name") val destinationName: String? = null,
+    @SerialName("recommended_route_id") val recommendedRouteId: String? = null,
+    @SerialName("recommended_duration_s") val recommendedDurationS: Int? = null,
+    @SerialName("actual_duration_s") val actualDurationS: Int,
+    val deviated: Boolean,
+    @SerialName("started_at_ms") val startedAtMs: Long,
+    @SerialName("ended_at_ms") val endedAtMs: Long,
+    val points: List<RecordedTripTrackPoint>,
+)

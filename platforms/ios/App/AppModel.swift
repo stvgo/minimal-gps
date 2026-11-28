@@ -335,12 +335,19 @@ final class AppModel: ObservableObject {
             )
         )
         bind(runtime)
+        let routeProvider = liveRouteProvider
+        runtime.onTripCompleted = { payload in
+            Task.detached(priority: .utility) {
+                await routeProvider.recordTrip(payload)
+            }
+        }
         self.runtime = runtime
         isDemoActive = false
         navigationFailure = nil
         let started = runtime.start(
             destination: selectedPlace.location,
-            destinationPOIID: selectedPlace.id.isEmpty ? nil : selectedPlace.id
+            destinationPOIID: selectedPlace.id.isEmpty ? nil : selectedPlace.id,
+            destinationName: selectedPlace.name
         )
         isNavigationActive = started
         if !started {

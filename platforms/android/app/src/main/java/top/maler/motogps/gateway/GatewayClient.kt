@@ -25,6 +25,7 @@ import okhttp3.Response
 import top.maler.motogps.model.GatewayFailureEnvelope
 import top.maler.motogps.model.PlaceSearchEnvelope
 import top.maler.motogps.model.PlaceSearchResult
+import top.maler.motogps.model.RecordedTripPayload
 import top.maler.motogps.model.RouteEnvelope
 import top.maler.motogps.model.RouteOptionsEnvelope
 import top.maler.motogps.model.RoutePlan
@@ -156,6 +157,16 @@ class GatewayClient(
             readBounded(it, 65_536)
         }
         return decode(bytes, GatewayHealth.serializer())
+    }
+
+    suspend fun recordTrip(payload: RecordedTripPayload) {
+        val json = gatewayJson.encodeToString(RecordedTripPayload.serializer(), payload)
+        val request = Request.Builder()
+            .url(endpoint("v1/trips/record"))
+            .header("Accept", "application/json")
+            .post(json.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        execute(request, timeoutSeconds = 10).close()
     }
 
     private fun endpoint(path: String): HttpUrl {

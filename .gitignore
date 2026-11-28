@@ -35,6 +35,7 @@ backups/
 # Rust
 target/
 **/target/
+backend-rs/data/
 
 # Android
 .gradle/

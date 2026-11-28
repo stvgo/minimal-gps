@@ -506,10 +506,15 @@ class AppModel(private val context: Context) {
             routeProvider = PreviewSelectedRouteProvider(preview.route, origin, GatewayRouteProvider(client)),
         )
         bind(runtime)
+        runtime.onTripCompleted = { payload ->
+            scope.launch {
+                runCatching { client.recordTrip(payload) }
+            }
+        }
         this.runtime = runtime
         isDemoActive = false
         navigationFailure = null
-        val started = runtime.start(place.location, place.id.ifEmpty { null })
+        val started = runtime.start(place.location, place.id.ifEmpty { null }, place.name)
         isNavigationActive = started
         if (started) {
             NavigationForegroundService.start(context)

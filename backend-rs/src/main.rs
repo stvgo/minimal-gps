@@ -1,3 +1,11 @@
+mod cache;
+mod geo;
+mod google_maps;
+mod llm_advisor;
+mod mapbox_fallback;
+mod models;
+mod route_intelligence;
+
 use axum::{
     body::Body,
     extract::{Query, State},
@@ -6,124 +14,47 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use serde::{Deserialize, Serialize};
+use cache::{places_cache_key, routes_cache_key, TtlCache};
+use geo::{fnv1a_64_hex, polyline_overlap_ratio};
+use google_maps::GoogleMapsConfig;
+use llm_advisor::LlmConfig;
+use models::{
+    PlaceItem, PlacesQuery, PlacesResponse, Point, RecordTripRequest, RouteBundle, RouteEnvelope,
+    RouteOptionsEnvelope, RouteRequest,
+};
+use route_intelligence::{
+    colombia_hour_from_ms, current_epoch_ms, synthesize_learned_route_bundle, RouteMemoryStore,
+};
 use std::{env, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tower_http::cors::CorsLayer;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 #[derive(Clone)]
 struct AppState {
     http_client: reqwest::Client,
+    google_cfg: Option<GoogleMapsConfig>,
     mapbox_token: String,
+    llm_cfg: Option<LlmConfig>,
     apk_path: PathBuf,
+    places_cache: Arc<TtlCache<Vec<PlaceItem>>>,
+    routes_cache: Arc<TtlCache<Vec<RouteBundle>>>,
+    active_route_cache: Arc<TtlCache<RouteBundle>>,
+    route_cache_ttl: Duration,
+    traffic_refresh_ttl: Duration,
+    memory: Arc<RouteMemoryStore>,
 }
 
-#[derive(Deserialize)]
-struct PlacesQuery {
-    keywords: Option<String>,
-    #[serde(rename = "origin.longitude_deg")]
-    origin_lon: Option<f64>,
-    #[serde(rename = "origin.latitude_deg")]
-    origin_lat: Option<f64>,
-}
-
-#[derive(Deserialize)]
-struct RouteRequest {
-    protocol_version: Option<u32>,
-    request_id: u64,
-    origin: Point,
-    destination: Point,
-    #[allow(dead_code)]
-    is_reroute: Option<bool>,
-}
-
-fn default_coordinate_system() -> String {
-    "WGS84".to_string()
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-struct Point {
-    #[serde(default = "default_coordinate_system")]
-    coordinate_system: String,
-    longitude_deg: f64,
-    latitude_deg: f64,
-}
-
-impl Point {
-    fn new(longitude_deg: f64, latitude_deg: f64) -> Self {
-        Self {
-            coordinate_system: "WGS84".to_string(),
-            longitude_deg,
-            latitude_deg,
+impl AppState {
+    fn active_provider_name(&self) -> &'static str {
+        if self.google_cfg.is_some() {
+            "google-maps"
+        } else if !self.mapbox_token.is_empty() {
+            "mapbox"
+        } else {
+            "unconfigured"
         }
     }
-}
-
-#[derive(Serialize, Clone, Debug)]
-struct Maneuver {
-    id: u32,
-    #[serde(rename = "type")]
-    maneuver_type: String,
-    route_offset_m: f64,
-    road_name: String,
-    instruction: String,
-    roundabout_exit: u32,
-}
-
-#[derive(Serialize, Clone, Debug)]
-struct TrafficSegment {
-    start_offset_m: f64,
-    end_offset_m: f64,
-    level: String,
-}
-
-#[derive(Serialize, Clone, Debug)]
-struct RouteBundle {
-    schema_version: u32,
-    route_id: String,
-    provider: String,
-    coordinate_system: String,
-    generated_at_ms: u64,
-    total_distance_m: f64,
-    total_duration_s: u32,
-    polyline: Vec<Point>,
-    maneuvers: Vec<Maneuver>,
-    traffic: Vec<TrafficSegment>,
-}
-
-#[derive(Serialize)]
-struct PlaceItem {
-    id: String,
-    name: String,
-    address: String,
-    city: String,
-    district: String,
-    display_area: String,
-    location: Point,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    distance_m: Option<u32>,
-}
-
-#[derive(Serialize)]
-struct PlacesResponse {
-    protocol_version: u32,
-    query: String,
-    places: Vec<PlaceItem>,
-}
-
-#[derive(Serialize)]
-struct RouteEnvelope {
-    protocol_version: u32,
-    request_id: u64,
-    route: RouteBundle,
-}
-
-#[derive(Serialize)]
-struct RouteOptionsEnvelope {
-    protocol_version: u32,
-    request_id: u64,
-    routes: Vec<RouteBundle>,
 }
 
 #[tokio::main]
@@ -136,41 +67,70 @@ async fn main() {
         .with(tracing_subscriber::fmt::layer())
         .init();
 
-    let mapbox_token = env::var("MAPBOX_ACCESS_TOKEN").unwrap_or_default();
-    if mapbox_token.is_empty() {
-        tracing::warn!("⚠️ MAPBOX_ACCESS_TOKEN is not set. Please set MAPBOX_ACCESS_TOKEN in environment / Railway.");
+    let google_cfg = GoogleMapsConfig::from_env();
+    let mapbox_token = env::var("MAPBOX_ACCESS_TOKEN").unwrap_or_default().trim().to_string();
+    let llm_cfg = LlmConfig::from_env();
+
+    if let Some(ref g) = google_cfg {
+        info!(
+            "Google Maps Platform active (mode={}, routing={}, traffic_on_polyline={}, tier={})",
+            g.travel_mode,
+            g.routing_preference,
+            g.traffic_on_polyline,
+            g.estimated_routes_tier()
+        );
+    } else if !mapbox_token.is_empty() {
+        warn!("GOOGLE_MAPS_API_KEY not set; falling back to Mapbox/Photon");
+    } else {
+        warn!("Neither GOOGLE_MAPS_API_KEY nor MAPBOX_ACCESS_TOKEN is set");
     }
-    
+
+    if let Some(ref llm) = llm_cfg {
+        info!("LLM semantic route advisor enabled ({})", llm.provider_name());
+    } else {
+        info!("LLM semantic route advisor disabled (deterministic corridor engine active)");
+    }
+
+    let data_dir = env::var("MOTO_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("data"));
+    let memory = Arc::new(RouteMemoryStore::load_or_new(data_dir.join("learned_routes.json")));
+
+    let route_cache_ttl_secs: u64 = env::var("MOTO_ROUTE_CACHE_TTL_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300);
+    let traffic_refresh_ttl_secs: u64 = env::var("MOTO_TRAFFIC_REFRESH_TTL_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300);
+
     let apk_path = env::var("MOTO_APK_PATH")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("app-debug.apk"));
 
     let http_client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(9))
         .build()
         .expect("failed to create reqwest client");
 
     let state = Arc::new(AppState {
         http_client,
+        google_cfg,
         mapbox_token,
+        llm_cfg,
         apk_path,
+        places_cache: Arc::new(TtlCache::new(600)),
+        routes_cache: Arc::new(TtlCache::new(400)),
+        active_route_cache: Arc::new(TtlCache::new(500)),
+        route_cache_ttl: Duration::from_secs(route_cache_ttl_secs),
+        traffic_refresh_ttl: Duration::from_secs(traffic_refresh_ttl_secs),
+        memory,
     });
 
-    let app = Router::new()
-        .route("/", get(root_handler))
-        .route("/healthz", get(healthz))
-        .route("/v1/places", get(search_places))
-        .route("/v1/route-options", post(route_options))
-        .route("/v1/routes", post(single_route))
-        .route("/moto-gps.apk", get(serve_apk))
-        .route("/app-debug.apk", get(serve_apk))
-        .layer(CorsLayer::permissive())
-        .with_state(state);
+    let app = build_router(state);
 
-    let env_port: Option<u16> = env::var("PORT")
-        .ok()
-        .and_then(|p| p.parse().ok());
-
+    let env_port: Option<u16> = env::var("PORT").ok().and_then(|p| p.parse().ok());
     let mut ports: Vec<u16> = Vec::new();
     if let Some(p) = env_port {
         ports.push(p);
@@ -187,13 +147,13 @@ async fn main() {
         let app_clone = app.clone();
         match tokio::net::TcpListener::bind(addr).await {
             Ok(listener) => {
-                info!("🚀 MOTO GPS Rust Backend running on http://{}", addr);
+                info!("MOTO GPS Rust Backend running on http://{}", addr);
                 handles.push(tokio::spawn(async move {
                     let _ = axum::serve(listener, app_clone).await;
                 }));
             }
             Err(e) => {
-                info!("Port {} not available or could not bind (skipping): {}", port, e);
+                info!("Port {} skipped: {}", port, e);
             }
         }
     }
@@ -205,54 +165,107 @@ async fn main() {
     std::future::pending::<()>().await;
 }
 
-async fn root_handler() -> impl IntoResponse {
-    axum::response::Html(r#"<!DOCTYPE html>
+fn build_router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/", get(root_handler))
+        .route("/healthz", get(healthz))
+        .route("/v1/places", get(search_places))
+        .route("/v1/route-options", post(route_options))
+        .route("/v1/routes", post(single_route))
+        .route("/v1/trips/record", post(record_trip))
+        .route("/v1/trips/learned", get(list_learned_trips))
+        .route("/moto-gps.apk", get(serve_apk))
+        .route("/app-debug.apk", get(serve_apk))
+        .layer(CorsLayer::permissive())
+        .with_state(state)
+}
+
+async fn root_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let provider = state.active_provider_name();
+    let (trips, cells) = state.memory.stats().await;
+    let llm_label = state
+        .llm_cfg
+        .as_ref()
+        .map(|l| l.provider_name())
+        .unwrap_or("disabled");
+
+    axum::response::Html(format!(
+        r#"<!DOCTYPE html>
 <html lang="es">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>MOTO GPS Gateway</title>
     <style>
-        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #0d1117; color: #c9d1d9; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; }
-        .card { background: #161b22; border: 1px solid #30363d; border-radius: 12px; padding: 32px; max-width: 520px; width: 90%; box-shadow: 0 8px 24px rgba(0,0,0,0.5); text-align: center; }
-        h1 { color: #58a6ff; margin-top: 0; font-size: 26px; }
-        .badge { display: inline-block; padding: 6px 14px; border-radius: 20px; font-weight: 600; font-size: 14px; background: #238636; color: #fff; margin-bottom: 20px; }
-        p { color: #8b949e; line-height: 1.6; }
-        .endpoints { text-align: left; background: #0d1117; border-radius: 8px; padding: 14px 18px; margin: 20px 0; font-family: monospace; font-size: 13px; }
-        .btn { display: inline-block; background: #238636; color: #fff; text-decoration: none; padding: 12px 24px; border-radius: 8px; font-weight: 600; transition: background 0.2s; margin-top: 10px; }
-        .btn:hover { background: #2ea043; }
+        body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #0d1117; color: #c9d1d9; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; }}
+        .card {{ background: #161b22; border: 1px solid #30363d; border-radius: 12px; padding: 32px; max-width: 560px; width: 90%; box-shadow: 0 8px 24px rgba(0,0,0,0.5); text-align: center; }}
+        h1 {{ color: #58a6ff; margin-top: 0; font-size: 26px; }}
+        .badge {{ display: inline-block; padding: 6px 14px; border-radius: 20px; font-weight: 600; font-size: 14px; background: #238636; color: #fff; margin-bottom: 14px; }}
+        p {{ color: #8b949e; line-height: 1.6; }}
+        .endpoints {{ text-align: left; background: #0d1117; border-radius: 8px; padding: 14px 18px; margin: 20px 0; font-family: monospace; font-size: 13px; line-height: 1.7; }}
+        .btn {{ display: inline-block; background: #238636; color: #fff; text-decoration: none; padding: 12px 24px; border-radius: 8px; font-weight: 600; transition: background 0.2s; margin-top: 10px; }}
+        .btn:hover {{ background: #2ea043; }}
     </style>
 </head>
 <body>
     <div class="card">
-        <h1>🏍️ MOTO GPS Gateway</h1>
-        <div class="badge">● Online (Rust Axum Engine)</div>
-        <p>Servidor de navegación de alta velocidad para Waveshare ESP32-S3 y teléfonos móviles.</p>
+        <h1>MOTO GPS Gateway</h1>
+        <div class="badge">● Online ({provider} · LLM: {llm_label})</div>
+        <p>Motor inteligente con Google Maps, caché de cuota gratuita, rutas aprendidas ({trips} recorridos, {cells} celdas) y optimización por tráfico + vías principales.</p>
         <div class="endpoints">
-            <div>🟢 <strong>GET</strong> /healthz - Estado y diagnóstico</div>
-            <div>🟢 <strong>GET</strong> /v1/places - Búsqueda de lugares</div>
-            <div>🟢 <strong>POST</strong> /v1/routes - Cálculo de rutas Mapbox</div>
-            <div>📲 <strong>GET</strong> /moto-gps.apk - Descarga directa del APK</div>
+            <div><strong>GET</strong> /healthz - Estado, caché y memoria</div>
+            <div><strong>GET</strong> /v1/places - Búsqueda con Google Places + caché</div>
+            <div><strong>POST</strong> /v1/route-options - Rutas + atajos aprendidos</div>
+            <div><strong>POST</strong> /v1/routes - Ruta activa / refresco protegido</div>
+            <div><strong>POST</strong> /v1/trips/record - Guardar traza real del viaje</div>
+            <div><strong>GET</strong> /v1/trips/learned - Ver rutas y atajos aprendidos</div>
+            <div><strong>GET</strong> /moto-gps.apk - Descarga del APK Android</div>
         </div>
-        <a class="btn" href="/moto-gps.apk">📲 Descargar App Android (APK)</a>
+        <a class="btn" href="/moto-gps.apk">Descargar App Android (APK)</a>
     </div>
 </body>
-</html>"#)
+</html>"#
+    ))
 }
 
-async fn healthz() -> impl IntoResponse {
+async fn healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let provider = state.active_provider_name();
+    let ready = provider != "unconfigured";
+    let (pl_entries, pl_hits, pl_misses) = state.places_cache.stats().await;
+    let (rt_entries, rt_hits, rt_misses) = state.routes_cache.stats().await;
+    let (trips_count, corridor_cells) = state.memory.stats().await;
+
     Json(serde_json::json!({
         "status": "ok",
-        "ready_for_live_navigation": true,
-        "provider": "mapbox",
+        "ready_for_live_navigation": ready,
+        "provider": provider,
         "engine": "rust-axum",
+        "google_maps": state.google_cfg.as_ref().map(|g| serde_json::json!({
+            "travel_mode": g.travel_mode,
+            "routing_preference": g.routing_preference,
+            "traffic_on_polyline": g.traffic_on_polyline,
+            "estimated_routes_tier": g.estimated_routes_tier(),
+            "region_code": g.region_code,
+        })),
+        "llm_advisor": state.llm_cfg.as_ref().map(|l| l.provider_name()).unwrap_or("disabled"),
+        "cache": {
+            "places": { "entries": pl_entries, "hits": pl_hits, "misses": pl_misses },
+            "routes": { "entries": rt_entries, "hits": rt_hits, "misses": rt_misses },
+            "route_ttl_secs": state.route_cache_ttl.as_secs(),
+            "traffic_refresh_ttl_secs": state.traffic_refresh_ttl.as_secs(),
+        },
+        "learned_memory": {
+            "trips": trips_count,
+            "corridor_cells": corridor_cells,
+        },
         "capabilities": {
-            "route_planning": true,
-            "route_traffic": true,
+            "route_planning": ready,
+            "route_traffic": ready,
             "road_speed_limits": false,
             "traffic_light_countdown": false,
             "surrounding_map": false,
-            "map_city_search": true
+            "map_city_search": ready,
+            "learned_routes": true
         },
         "map_source": { "enabled": false }
     }))
@@ -262,8 +275,8 @@ async fn search_places(
     State(state): State<Arc<AppState>>,
     Query(params): Query<PlacesQuery>,
 ) -> impl IntoResponse {
-    let keywords = params.keywords.unwrap_or_default().trim().to_string();
-    if keywords.is_empty() {
+    let keywords = params.keywords.as_deref().unwrap_or("").trim().to_string();
+    if keywords.chars().count() < 2 {
         return Json(PlacesResponse {
             protocol_version: 1,
             query: keywords,
@@ -271,27 +284,62 @@ async fn search_places(
         });
     }
 
-    let origin = match (params.origin_lon, params.origin_lat) {
-        (Some(lon), Some(lat)) => Some(Point::new(lon, lat)),
-        _ => None,
-    };
+    let origin = params.origin_point();
+    let region = params
+        .region
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("CO");
 
-    // 1. Try Komoot Photon (OpenStreetMap)
-    if let Some(mut places) = search_photon(&state.http_client, &keywords, origin.as_ref()).await {
-        if !places.is_empty() {
-            places.truncate(10);
-            return Json(PlacesResponse {
-                protocol_version: 1,
-                query: keywords,
-                places,
-            });
+    let cache_key = places_cache_key(
+        &keywords,
+        origin.as_ref().map(|p| (p.longitude_deg, p.latitude_deg)),
+        region,
+    );
+
+    if let Some(cached) = state.places_cache.get(&cache_key).await {
+        return Json(PlacesResponse {
+            protocol_version: 1,
+            query: keywords,
+            places: cached,
+        });
+    }
+
+    let mut places = Vec::new();
+    if let Some(ref gcfg) = state.google_cfg {
+        match google_maps::search_places(
+            &state.http_client,
+            gcfg,
+            &keywords,
+            origin.as_ref(),
+            params.region.as_deref(),
+        )
+        .await
+        {
+            Ok(res) => places = res,
+            Err(err) => {
+                warn!("Google Places failed ({}), trying fallback", err);
+            }
         }
     }
 
-    // 2. Fallback to Mapbox Geocoding
-    let places = search_mapbox(&state.http_client, &state.mapbox_token, &keywords, origin.as_ref())
-        .await
-        .unwrap_or_default();
+    if places.is_empty() && (!state.mapbox_token.is_empty() || state.google_cfg.is_none()) {
+        places = mapbox_fallback::search_places_photon_and_mapbox(
+            &state.http_client,
+            &state.mapbox_token,
+            &keywords,
+            origin.as_ref(),
+        )
+        .await;
+    }
+
+    if !places.is_empty() {
+        state
+            .places_cache
+            .insert(cache_key, places.clone(), Duration::from_secs(86_400))
+            .await;
+    }
 
     Json(PlacesResponse {
         protocol_version: 1,
@@ -300,145 +348,18 @@ async fn search_places(
     })
 }
 
-async fn search_photon(
-    client: &reqwest::Client,
-    keywords: &str,
-    origin: Option<&Point>,
-) -> Option<Vec<PlaceItem>> {
-    let (lat, lon) = match origin {
-        Some(p) => (p.latitude_deg.to_string(), p.longitude_deg.to_string()),
-        None => ("4.711".to_string(), "-74.072".to_string()),
-    };
-
-    let url = format!(
-        "https://photon.komoot.io/api/?q={}&lat={}&lon={}&limit=12",
-        urlencoding::encode(keywords),
-        lat,
-        lon
-    );
-
-    let res = client
-        .get(&url)
-        .header("User-Agent", "MotoGPS/1.0")
-        .send()
-        .await
-        .ok()?;
-
-    if !res.status().is_success() {
-        return None;
-    }
-
-    let json: serde_json::Value = res.json().await.ok()?;
-    let features = json.get("features")?.as_array()?;
-    let mut results = Vec::new();
-
-    for f in features {
-        let props = f.get("properties")?;
-        let country = props.get("country").and_then(|v| v.as_str()).unwrap_or("");
-        let countrycode = props.get("countrycode").and_then(|v| v.as_str()).unwrap_or("");
-        if !country.is_empty() && country != "Colombia" && countrycode != "CO" {
-            continue;
-        }
-
-        let coords = f.get("geometry")?.get("coordinates")?.as_array()?;
-        if coords.len() < 2 {
-            continue;
-        }
-        let pt = Point::new(coords[0].as_f64()?, coords[1].as_f64()?);
-
-        let name = props
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or(keywords);
-        let city = props
-            .get("city")
-            .or_else(|| props.get("district"))
-            .or_else(|| props.get("state"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("Bogotá");
-        let street = props.get("street").and_then(|v| v.as_str()).unwrap_or("");
-        let address = if !street.is_empty() {
-            format!("{}, {}", street, city)
-        } else {
-            name.to_string()
-        };
-
-        let dist = origin.map(|o| distance_m(o, &pt));
-
-        results.push(PlaceItem {
-            id: props.get("osm_id").map(|v| v.to_string()).unwrap_or_else(|| name.to_string()),
-            name: name.to_string(),
-            address,
-            city: city.to_string(),
-            district: String::new(),
-            display_area: city.to_string(),
-            location: pt,
-            distance_m: dist,
-        });
-    }
-
-    Some(results)
-}
-
-async fn search_mapbox(
-    client: &reqwest::Client,
-    token: &str,
-    keywords: &str,
-    origin: Option<&Point>,
-) -> Option<Vec<PlaceItem>> {
-    let mut url = format!(
-        "https://api.mapbox.com/geocoding/v5/mapbox.places/{}.json?access_token={}&country=co&limit=8",
-        urlencoding::encode(keywords),
-        token
-    );
-    if let Some(p) = origin {
-        url.push_str(&format!("&proximity={},{}", p.longitude_deg, p.latitude_deg));
-    }
-
-    let res = client.get(&url).send().await.ok()?;
-    if !res.status().is_success() {
-        return None;
-    }
-
-    let json: serde_json::Value = res.json().await.ok()?;
-    let features = json.get("features")?.as_array()?;
-    let mut results = Vec::new();
-
-    for f in features {
-        let center = f.get("center")?.as_array()?;
-        if center.len() < 2 {
-            continue;
-        }
-        let pt = Point::new(center[0].as_f64()?, center[1].as_f64()?);
-        let name = f.get("text").and_then(|v| v.as_str()).unwrap_or("");
-        let place_name = f.get("place_name").and_then(|v| v.as_str()).unwrap_or("");
-        let id = f.get("id").and_then(|v| v.as_str()).unwrap_or("");
-
-        let dist = origin.map(|o| distance_m(o, &pt));
-
-        results.push(PlaceItem {
-            id: id.to_string(),
-            name: name.to_string(),
-            address: place_name.to_string(),
-            city: "Colombia".to_string(),
-            district: String::new(),
-            display_area: place_name.to_string(),
-            location: pt,
-            distance_m: dist,
-        });
-    }
-
-    Some(results)
-}
-
 async fn route_options(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<RouteRequest>,
 ) -> Result<Json<RouteOptionsEnvelope>, StatusCode> {
-    let routes = fetch_mapbox_routes(&state.http_client, &state.mapbox_token, &payload.origin, &payload.destination)
+    if !payload.origin.is_valid() || !payload.destination.is_valid() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let routes = compute_intelligent_routes(&state, &payload)
         .await
         .map_err(|e| {
-            error!("Mapbox directions error: {:?}", e);
+            error!("Route planning error: {}", e);
             StatusCode::BAD_GATEWAY
         })?;
 
@@ -453,15 +374,48 @@ async fn single_route(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<RouteRequest>,
 ) -> Result<Json<RouteEnvelope>, StatusCode> {
-    let routes = fetch_mapbox_routes(&state.http_client, &state.mapbox_token, &payload.origin, &payload.destination)
+    if !payload.origin.is_valid() || !payload.destination.is_valid() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let is_reroute = payload.is_reroute.unwrap_or(false);
+
+    // Protect free-tier quota during the 60s traffic refresh cycle:
+    // SharedNavigationRuntime sends `previous_route_id` with `is_reroute=false`.
+    if !is_reroute {
+        if let Some(ref prev_id) = payload.previous_route_id {
+            // If navigating a learned route, keep its exact baseline so traffic refresh stays aligned.
+            let max_age = if prev_id.starts_with("learned-") {
+                Duration::from_secs(7_200)
+            } else {
+                state.traffic_refresh_ttl
+            };
+            if let Some(cached) = state.active_route_cache.get_within_age(prev_id, Some(max_age)).await {
+                return Ok(Json(RouteEnvelope {
+                    protocol_version: 1,
+                    request_id: payload.request_id,
+                    route: cached,
+                }));
+            }
+        }
+    } else if let Some(ref prev_id) = payload.previous_route_id {
+        // Passive learning: rider deviated off `previous_route_id` at `payload.origin`
+        if let Some(prev_route) = state.active_route_cache.get(prev_id).await {
+            state
+                .memory
+                .record_implicit_reroute(&payload.origin, &prev_route)
+                .await;
+        }
+    }
+
+    let routes = compute_intelligent_routes(&state, &payload)
         .await
         .map_err(|e| {
-            error!("Mapbox directions error: {:?}", e);
+            error!("Single route planning error: {}", e);
             StatusCode::BAD_GATEWAY
         })?;
 
     let primary = routes.into_iter().next().ok_or(StatusCode::NOT_FOUND)?;
-
     Ok(Json(RouteEnvelope {
         protocol_version: 1,
         request_id: payload.request_id,
@@ -469,167 +423,313 @@ async fn single_route(
     }))
 }
 
-async fn fetch_mapbox_routes(
-    client: &reqwest::Client,
-    token: &str,
-    origin: &Point,
-    dest: &Point,
+async fn compute_intelligent_routes(
+    state: &AppState,
+    req: &RouteRequest,
 ) -> Result<Vec<RouteBundle>, String> {
-    let url = format!(
-        "https://api.mapbox.com/directions/v5/mapbox/driving-traffic/{},{};{},{}?access_token={}&geometries=geojson&steps=true&overview=full&alternatives=true&annotations=congestion",
-        origin.longitude_deg, origin.latitude_deg, dest.longitude_deg, dest.latitude_deg, token
+    let provider_tag = state.active_provider_name();
+
+    // 1. Base API routes (cached)
+    let base_key = routes_cache_key(
+        req.origin.latitude_deg,
+        req.origin.longitude_deg,
+        req.destination.latitude_deg,
+        req.destination.longitude_deg,
+        provider_tag,
+        "",
     );
 
-    let res = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-
-    if !res.status().is_success() {
-        return Err(format!("Mapbox status: {}", res.status()));
-    }
-
-    let json: serde_json::Value = res.json().await.map_err(|e| e.to_string())?;
-    let raw_routes = json
-        .get("routes")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| "No routes found".to_string())?;
-
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-
-    let mut bundles = Vec::new();
-    for r in raw_routes.iter().take(3) {
-        let total_distance_m = r.get("distance").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let total_duration_s = r.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0).round() as u32;
-
-        let mut polyline = Vec::new();
-        if let Some(coords) = r.get("geometry").and_then(|g| g.get("coordinates")).and_then(|c| c.as_array()) {
-            for c in coords {
-                if let (Some(lon), Some(lat)) = (c.get(0).and_then(|v| v.as_f64()), c.get(1).and_then(|v| v.as_f64())) {
-                    polyline.push(Point::new(lon, lat));
+    let mut last_provider_err: Option<String> = None;
+    let base_routes = if let Some(cached) = state.routes_cache.get(&base_key).await {
+        cached
+    } else {
+        match fetch_provider_routes(state, &req.origin, &req.destination, &[]).await {
+            Ok(fetched) => {
+                if !fetched.is_empty() {
+                    state
+                        .routes_cache
+                        .insert(base_key, fetched.clone(), state.route_cache_ttl)
+                        .await;
                 }
+                fetched
+            }
+            Err(err) => {
+                last_provider_err = Some(err);
+                Vec::new()
             }
         }
+    };
 
-        let mut maneuvers = Vec::new();
-        let mut traffic = Vec::new();
-        let mut maneuver_id = 1;
-        let mut route_offset_m = 0.0;
+    // 2. Find similar learned trips & optional LLM semantic match
+    let hour_co = colombia_hour_from_ms(current_epoch_ms());
+    let (mut matched_shortcuts, candidate_summaries) = state
+        .memory
+        .find_matching_shortcuts(&req.origin, &req.destination, hour_co)
+        .await;
 
-        if let Some(legs) = r.get("legs").and_then(|l| l.as_array()) {
-            for leg in legs {
-                if let Some(steps) = leg.get("steps").and_then(|s| s.as_array()) {
-                    for step in steps {
-                        let step_dist = step.get("distance").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        let name = step.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                        let instruction = step.get("maneuver").and_then(|m| m.get("instruction")).and_then(|v| v.as_str()).unwrap_or("");
-                        let man_type = step.get("maneuver").and_then(|m| m.get("type")).and_then(|v| v.as_str()).unwrap_or("");
-                        let man_modifier = step.get("maneuver").and_then(|m| m.get("modifier")).and_then(|v| v.as_str()).unwrap_or("");
-                        let exit = step.get("maneuver").and_then(|m| m.get("exit")).and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let llm_selected_ids = if let Some(ref llm_cfg) = state.llm_cfg {
+        if !candidate_summaries.is_empty() {
+            llm_advisor::select_similar_trips(
+                &state.http_client,
+                llm_cfg,
+                req.origin.latitude_deg,
+                req.origin.longitude_deg,
+                req.destination.latitude_deg,
+                req.destination.longitude_deg,
+                req.destination_name.as_deref(),
+                hour_co,
+                &candidate_summaries,
+            )
+            .await
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
 
-                        maneuvers.push(Maneuver {
-                            id: maneuver_id,
-                            maneuver_type: map_maneuver(man_type, man_modifier),
-                            route_offset_m: (route_offset_m + step_dist).round(),
-                            road_name: name.to_string(),
-                            instruction: instruction.to_string(),
-                            roundabout_exit: exit,
-                        });
-                        maneuver_id += 1;
-                        route_offset_m += step_dist;
-                    }
-                }
-
-                if let Some(congestions) = leg.get("annotation").and_then(|a| a.get("congestion")).and_then(|c| c.as_array()) {
-                    if !congestions.is_empty() {
-                        let leg_distance = leg.get("distance").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        let seg_dist = leg_distance / congestions.len() as f64;
-                        let mut seg_start = 0.0;
-                        for c in congestions {
-                            let seg_end = seg_start + seg_dist;
-                            traffic.push(TrafficSegment {
-                                start_offset_m: seg_start.round(),
-                                end_offset_m: seg_end.round(),
-                                level: map_traffic(c.as_str().unwrap_or("")),
-                            });
-                            seg_start = seg_end;
-                        }
-                    }
-                }
+    if !llm_selected_ids.is_empty() {
+        for m in &mut matched_shortcuts {
+            if llm_selected_ids.contains(&m.trip.id) {
+                m.similarity_score += 45.0;
             }
         }
-
-        let route_id = format!("mapbox-{}-{}-{}", now_ms, total_distance_m as u64, total_duration_s);
-
-        bundles.push(RouteBundle {
-            schema_version: 1,
-            route_id,
-            provider: "amap".to_string(), // Keep "amap" for schema protocol compatibility
-            coordinate_system: "GCJ-02".to_string(),
-            generated_at_ms: now_ms,
-            total_distance_m: total_distance_m.round(),
-            total_duration_s,
-            polyline,
-            maneuvers,
-            traffic,
+        matched_shortcuts.sort_by(|a, b| {
+            b.similarity_score
+                .partial_cmp(&a.similarity_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
         });
     }
 
-    Ok(bundles)
+    let mut all_candidates: Vec<(RouteBundle, bool)> =
+        base_routes.into_iter().map(|r| (r, false)).collect();
+
+    // 3. Inject top learned shortcut / preferred route if distinct from API routes
+    if let Some(top_match) = matched_shortcuts.first() {
+        let mut injected: Option<RouteBundle> = None;
+
+        if !top_match.via_waypoints.is_empty() && state.google_cfg.is_some() {
+            let via_sig = via_signature(&top_match.via_waypoints);
+            let via_key = routes_cache_key(
+                req.origin.latitude_deg,
+                req.origin.longitude_deg,
+                req.destination.latitude_deg,
+                req.destination.longitude_deg,
+                provider_tag,
+                &via_sig,
+            );
+            let via_routes = if let Some(cached) = state.routes_cache.get(&via_key).await {
+                Some(cached)
+            } else if let Ok(fetched) = fetch_provider_routes(
+                state,
+                &req.origin,
+                &req.destination,
+                &top_match.via_waypoints,
+            )
+            .await
+            {
+                if !fetched.is_empty() {
+                    state
+                        .routes_cache
+                        .insert(via_key, fetched.clone(), state.route_cache_ttl)
+                        .await;
+                }
+                Some(fetched)
+            } else {
+                None
+            };
+
+            if let Some(mut list) = via_routes {
+                if let Some(via_bundle) = list.drain(..).next() {
+                    let overlap_with_api = all_candidates
+                        .iter()
+                        .map(|(b, _)| polyline_overlap_ratio(&b.polyline, &via_bundle.polyline, 45.0))
+                        .fold(0.0_f64, f64::max);
+                    if overlap_with_api < 0.85 {
+                        injected = Some(via_bundle);
+                    }
+                }
+            }
+        }
+
+        // Fallback to direct synthesized learned route when exact/deviated shortcut differs from API
+        if injected.is_none() && (top_match.trip.deviated || all_candidates.is_empty()) {
+            if let Some(synth) =
+                synthesize_learned_route_bundle(top_match, &req.origin, &req.destination)
+            {
+                let overlap_with_api = all_candidates
+                    .iter()
+                    .map(|(b, _)| polyline_overlap_ratio(&b.polyline, &synth.polyline, 50.0))
+                    .fold(0.0_f64, f64::max);
+                if overlap_with_api < 0.82 || all_candidates.is_empty() {
+                    injected = Some(synth);
+                }
+            }
+        }
+
+        if let Some(bundle) = injected {
+            all_candidates.push((bundle, true));
+        }
+    }
+
+    if all_candidates.is_empty() {
+        return Err(last_provider_err.unwrap_or_else(|| "No candidate routes available".to_string()));
+    }
+
+    // 4. Rank with custom fastest-route algorithm (traffic + main roads + turn friction + learned graph)
+    let ranked = state
+        .memory
+        .score_and_rank_routes(all_candidates, &llm_selected_ids)
+        .await;
+
+    let mut result = Vec::with_capacity(ranked.len());
+    for scored in ranked {
+        info!(
+            "Candidate {} -> dur={}s, cost={:.1}s (arterial_bonus=-{:.1}s, turns=+{:.1}s, traffic=+{:.1}s, learned=-{:.1}s, variant={})",
+            scored.bundle.route_id,
+            scored.bundle.total_duration_s,
+            scored.effective_cost_s,
+            scored.arterial_bonus_s,
+            scored.turn_penalty_s,
+            scored.traffic_penalty_s,
+            scored.learned_credit_s,
+            scored.is_learned_variant
+        );
+        state
+            .active_route_cache
+            .insert(
+                scored.bundle.route_id.clone(),
+                scored.bundle.clone(),
+                Duration::from_secs(7_200),
+            )
+            .await;
+        result.push(scored.bundle);
+    }
+    Ok(result)
 }
 
-fn map_maneuver(mtype: &str, modifier: &str) -> String {
-    match mtype {
-        "arrive" => "arrive".to_string(),
-        "roundabout" | "rotary" => {
-            if modifier == "exit" { "exit".to_string() } else { "roundabout".to_string() }
+async fn fetch_provider_routes(
+    state: &AppState,
+    origin: &Point,
+    destination: &Point,
+    via_waypoints: &[Point],
+) -> Result<Vec<RouteBundle>, String> {
+    if let Some(ref gcfg) = state.google_cfg {
+        match google_maps::compute_routes(
+            &state.http_client,
+            gcfg,
+            origin,
+            destination,
+            via_waypoints,
+        )
+        .await
+        {
+            Ok(routes) if !routes.is_empty() => return Ok(routes),
+            Err(err) => {
+                if !state.mapbox_token.is_empty() && via_waypoints.is_empty() {
+                    warn!("Google Routes failed ({}), falling back to Mapbox", err);
+                } else {
+                    return Err(err);
+                }
+            }
+            _ => {}
         }
-        _ => {
-            if modifier.contains("right") {
-                if modifier.contains("sharp") { "sharp_right".to_string() }
-                else if modifier.contains("slight") { "slight_right".to_string() }
-                else if modifier.contains("uturn") { "u_turn_right".to_string() }
-                else { "right".to_string() }
-            } else if modifier.contains("left") {
-                if modifier.contains("sharp") { "sharp_left".to_string() }
-                else if modifier.contains("slight") { "slight_left".to_string() }
-                else if modifier.contains("uturn") { "u_turn_left".to_string() }
-                else { "left".to_string() }
-            } else {
-                "continue".to_string()
+    }
+
+    if !state.mapbox_token.is_empty() && via_waypoints.is_empty() {
+        return mapbox_fallback::fetch_mapbox_routes(
+            &state.http_client,
+            &state.mapbox_token,
+            origin,
+            destination,
+        )
+        .await;
+    }
+
+    Err("No active route provider configured".to_string())
+}
+
+fn via_signature(waypoints: &[Point]) -> String {
+    let raw: String = waypoints
+        .iter()
+        .map(|p| format!("{:.4},{:.4}", p.latitude_deg, p.longitude_deg))
+        .collect::<Vec<_>>()
+        .join("|");
+    fnv1a_64_hex(&raw)[..10].to_string()
+}
+
+async fn record_trip(
+    State(state): State<Arc<AppState>>,
+    Json(mut payload): Json<RecordTripRequest>,
+) -> Result<impl IntoResponse, StatusCode> {
+    if !payload.origin.is_valid() || !payload.destination.is_valid() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    // If the mobile client only sent `recommended_route_id` without repeating the full
+    // polyline over the network, hydrate `recommended_polyline` from `active_route_cache`!
+    if payload.recommended_polyline.is_none() {
+        if let Some(ref rec_id) = payload.recommended_route_id {
+            if let Some(cached) = state.active_route_cache.get(rec_id).await {
+                if payload.recommended_duration_s.is_none() {
+                    payload.recommended_duration_s = Some(cached.total_duration_s);
+                }
+                payload.recommended_polyline = Some(cached.polyline);
             }
         }
     }
-}
 
-fn map_traffic(c: &str) -> String {
-    match c.to_lowercase().as_str() {
-        "severe" => "severe".to_string(),
-        "heavy" => "congested".to_string(),
-        "moderate" => "slow".to_string(),
-        _ => "free_flow".to_string(),
+    let (response, stored_trip) = state
+        .memory
+        .record_trip(&payload)
+        .await
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+
+    if let Some(llm_cfg) = state.llm_cfg.clone() {
+        let client = state.http_client.clone();
+        let memory = state.memory.clone();
+        tokio::spawn(async move {
+            if let Some(summary) = llm_advisor::summarize_recorded_trip(
+                &client,
+                &llm_cfg,
+                &stored_trip.destination_name,
+                stored_trip.hour_colombia,
+                stored_trip.distance_m,
+                stored_trip.actual_duration_s,
+                stored_trip.recommended_duration_s,
+                stored_trip.deviated,
+                stored_trip.avg_speed_mps * 3.6,
+            )
+            .await
+            {
+                memory.update_trip_summary(&stored_trip.id, summary).await;
+            }
+        });
     }
+
+    Ok(Json(response))
 }
 
-fn distance_m(p1: &Point, p2: &Point) -> u32 {
-    let r = 6371000.0;
-    let d_lat = (p2.latitude_deg - p1.latitude_deg).to_radians();
-    let d_lon = (p2.longitude_deg - p1.longitude_deg).to_radians();
-    let a = (d_lat / 2.0).sin().powi(2)
-        + p1.latitude_deg.to_radians().cos() * p2.latitude_deg.to_radians().cos() * (d_lon / 2.0).sin().powi(2);
-    let c = 2.0 * a.sqrt().atan2((1.0 - a).sqrt());
-    (r * c).round() as u32
+async fn list_learned_trips(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let data = state.memory.snapshot().await;
+    Json(serde_json::json!({
+        "status": "ok",
+        "trips_count": data.trips.len(),
+        "corridor_cells_count": data.corridors.len(),
+        "trips": data.trips,
+    }))
 }
 
 async fn serve_apk(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let path = &state.apk_path;
     let file = match tokio::fs::File::open(path).await {
         Ok(f) => f,
-        Err(_) => return Response::builder().status(StatusCode::NOT_FOUND).body(Body::empty()).unwrap(),
+        Err(_) => {
+            return Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .body(Body::empty())
+                .unwrap()
+        }
     };
 
     let len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
@@ -637,9 +737,392 @@ async fn serve_apk(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let body = Body::from_stream(stream);
 
     let mut headers = HeaderMap::new();
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/vnd.android.package-archive"));
-    headers.insert(header::CONTENT_DISPOSITION, HeaderValue::from_static("attachment; filename=\"moto-gps.apk\""));
-    headers.insert(header::CONTENT_LENGTH, HeaderValue::from_str(&len.to_string()).unwrap());
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/vnd.android.package-archive"),
+    );
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=\"moto-gps.apk\""),
+    );
+    headers.insert(
+        header::CONTENT_LENGTH,
+        HeaderValue::from_str(&len.to_string()).unwrap(),
+    );
 
     (StatusCode::OK, headers, body).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geo::decode_encoded_polyline;
+    use crate::models::{Maneuver, TrafficSegment, TrackPoint};
+    use crate::route_intelligence::score_single_route;
+
+    #[test]
+    fn places_query_supports_flat_and_nested_origin() {
+        let flat: PlacesQuery = serde_json::from_str(
+            r#"{"keywords":"Calle 100","longitude_deg":-74.05,"latitude_deg":4.68}"#,
+        )
+        .unwrap();
+        let pt = flat.origin_point().unwrap();
+        assert!((pt.longitude_deg - (-74.05)).abs() < 1e-6);
+        assert!((pt.latitude_deg - 4.68).abs() < 1e-6);
+
+        let nested: PlacesQuery = serde_json::from_str(
+            r#"{"keywords":"Unicentro","origin.longitude_deg":-75.57,"origin.latitude_deg":6.24}"#,
+        )
+        .unwrap();
+        let pt2 = nested.origin_point().unwrap();
+        assert!((pt2.longitude_deg - (-75.57)).abs() < 1e-6);
+        assert!((pt2.latitude_deg - 6.24).abs() < 1e-6);
+    }
+
+    #[test]
+    fn google_places_json_parses_colombian_address() {
+        let json = serde_json::json!({
+            "places": [{
+                "id": "ChIJ123",
+                "displayName": { "text": "Centro Comercial Andino" },
+                "shortFormattedAddress": "Cra. 11 #82-71, Bogotá",
+                "formattedAddress": "Cra. 11 #82-71, Chapinero, Bogotá, Cundinamarca, Colombia",
+                "location": { "latitude": 4.6667, "longitude": -74.0528 },
+                "addressComponents": [
+                    { "longText": "Chapinero", "types": ["sublocality_level_1"] },
+                    { "longText": "Bogotá", "types": ["locality"] }
+                ]
+            }]
+        });
+        let origin = Point::new(-74.0600, 4.6600);
+        let parsed = google_maps::parse_places_response(&json, Some(&origin));
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "Centro Comercial Andino");
+        assert_eq!(parsed[0].city, "Bogotá");
+        assert_eq!(parsed[0].district, "Chapinero");
+        assert_eq!(parsed[0].display_area, "Bogotá · Chapinero");
+        assert!(parsed[0].distance_m.unwrap() > 500);
+    }
+
+    #[test]
+    fn google_routes_json_parses_geojson_and_maneuvers() {
+        let json = serde_json::json!({
+            "routes": [{
+                "distanceMeters": 3200,
+                "duration": "480s",
+                "staticDuration": "360s",
+                "polyline": {
+                    "geoJsonLinestring": {
+                        "type": "LineString",
+                        "coordinates": [
+                            [-74.0600, 4.6600],
+                            [-74.0550, 4.6650],
+                            [-74.0500, 4.6700]
+                        ]
+                    }
+                },
+                "legs": [{
+                    "steps": [
+                        {
+                            "distanceMeters": 1800,
+                            "navigationInstruction": {
+                                "maneuver": "STRAIGHT",
+                                "instructions": "Continúa por Av. Carrera 15"
+                            }
+                        },
+                        {
+                            "distanceMeters": 1400,
+                            "navigationInstruction": {
+                                "maneuver": "TURN_RIGHT",
+                                "instructions": "Gira a la derecha hacia Calle 85"
+                            }
+                        }
+                    ]
+                }]
+            }]
+        });
+
+        let routes = google_maps::parse_routes_response(&json, "gm").unwrap();
+        assert_eq!(routes.len(), 1);
+        let r = &routes[0];
+        assert_eq!(r.total_duration_s, 480);
+        assert_eq!(r.total_distance_m, 3200.0);
+        assert_eq!(r.polyline.len(), 3);
+        assert_eq!(r.maneuvers.len(), 3); // 2 steps + synthetic arrive
+        assert_eq!(r.maneuvers[0].road_name, "Av. Carrera 15");
+        assert_eq!(r.maneuvers[1].maneuver_type, "right");
+        assert_eq!(r.maneuvers[1].road_name, "Calle 85");
+        assert_eq!(r.maneuvers[2].maneuver_type, "arrive");
+        // ratio = 480/360 = 1.33 -> slow
+        assert_eq!(r.traffic[0].level, "slow");
+    }
+
+    #[test]
+    fn encoded_polyline_decoder_works() {
+        let pts = decode_encoded_polyline("_p~iF~ps|U_ulLnnqC_mqNvxq`@");
+        assert_eq!(pts.len(), 3);
+        assert!((pts[0].latitude_deg - 38.5).abs() < 1e-4);
+        assert!((pts[0].longitude_deg - (-120.2)).abs() < 1e-4);
+    }
+
+    #[tokio::test]
+    async fn route_memory_learns_shortcut_and_ranks_arterial_fastest() {
+        let temp_path = std::env::temp_dir().join(format!(
+            "moto_test_memory_{}.json",
+            current_epoch_ms()
+        ));
+        let _ = std::fs::remove_file(&temp_path);
+        let store = RouteMemoryStore::load_or_new(temp_path.clone());
+
+        // Recommended route goes straight east; rider deviates north through a faster shortcut
+        let rec_poly = vec![
+            Point::new(-74.080, 4.650),
+            Point::new(-74.070, 4.650),
+            Point::new(-74.060, 4.650),
+        ];
+        let ridden_points = vec![
+            TrackPoint { longitude_deg: -74.080, latitude_deg: 4.650, speed_mps: Some(12.0), timestamp_ms: Some(1_000) },
+            TrackPoint { longitude_deg: -74.075, latitude_deg: 4.655, speed_mps: Some(14.0), timestamp_ms: Some(40_000) },
+            TrackPoint { longitude_deg: -74.068, latitude_deg: 4.656, speed_mps: Some(14.5), timestamp_ms: Some(85_000) },
+            TrackPoint { longitude_deg: -74.060, latitude_deg: 4.650, speed_mps: Some(13.0), timestamp_ms: Some(140_000) },
+        ];
+
+        let req = RecordTripRequest {
+            trip_id: None,
+            origin: Point::new(-74.080, 4.650),
+            destination: Point::new(-74.060, 4.650),
+            destination_name: Some("Oficina".to_string()),
+            recommended_route_id: Some("gm-rec".to_string()),
+            recommended_polyline: Some(rec_poly.clone()),
+            recommended_duration_s: Some(360),
+            actual_duration_s: 210,
+            deviated: None,
+            started_at_ms: Some(1_000),
+            ended_at_ms: Some(211_000),
+            points: ridden_points,
+        };
+
+        let (resp, _trip) = store.record_trip(&req).await.unwrap();
+        assert!(resp.learned_shortcut_extracted);
+        assert!(resp.corridor_cells_updated > 0);
+
+        // Query a similar origin/destination slightly offset
+        let (matches, _) = store
+            .find_matching_shortcuts(
+                &Point::new(-74.081, 4.6505),
+                &Point::new(-74.059, 4.6502),
+                colombia_hour_from_ms(211_000),
+            )
+            .await;
+        assert!(!matches.is_empty());
+        assert!(!matches[0].via_waypoints.is_empty());
+
+        // Compare two routes with identical 300s base duration:
+        // Route A: residential with 5 turns and slow traffic
+        // Route B: main avenue with 1 turn, clear traffic, following the learned corridor
+        let route_a = RouteBundle {
+            schema_version: 1,
+            route_id: "slow-res".to_string(),
+            provider: "amap".to_string(),
+            coordinate_system: "GCJ-02".to_string(),
+            generated_at_ms: 0,
+            total_distance_m: 2500.0,
+            total_duration_s: 300,
+            polyline: rec_poly,
+            maneuvers: vec![
+                Maneuver { id: 1, maneuver_type: "left".into(), route_offset_m: 300.0, road_name: "Calle 12".into(), instruction: "".into(), roundabout_exit: 0 },
+                Maneuver { id: 2, maneuver_type: "sharp_right".into(), route_offset_m: 700.0, road_name: "Pasaje".into(), instruction: "".into(), roundabout_exit: 0 },
+                Maneuver { id: 3, maneuver_type: "left".into(), route_offset_m: 1200.0, road_name: "Calle 14".into(), instruction: "".into(), roundabout_exit: 0 },
+                Maneuver { id: 4, maneuver_type: "u_turn_left".into(), route_offset_m: 1800.0, road_name: "Calle 15".into(), instruction: "".into(), roundabout_exit: 0 },
+            ],
+            traffic: vec![TrafficSegment { start_offset_m: 0.0, end_offset_m: 2500.0, level: "congested".into() }],
+        };
+        let route_b = RouteBundle {
+            schema_version: 1,
+            route_id: "fast-art".to_string(),
+            provider: "amap".to_string(),
+            coordinate_system: "GCJ-02".to_string(),
+            generated_at_ms: 0,
+            total_distance_m: 2600.0,
+            total_duration_s: 300,
+            polyline: vec![
+                Point::new(-74.080, 4.650),
+                Point::new(-74.075, 4.655),
+                Point::new(-74.068, 4.656),
+                Point::new(-74.060, 4.650),
+            ],
+            maneuvers: vec![
+                Maneuver { id: 1, maneuver_type: "continue".into(), route_offset_m: 2200.0, road_name: "Avenida Boyacá".into(), instruction: "".into(), roundabout_exit: 0 },
+                Maneuver { id: 2, maneuver_type: "right".into(), route_offset_m: 2600.0, road_name: "Calle 85".into(), instruction: "".into(), roundabout_exit: 0 },
+            ],
+            traffic: vec![TrafficSegment { start_offset_m: 0.0, end_offset_m: 2600.0, level: "free_flow".into() }],
+        };
+
+        let snapshot = store.snapshot().await;
+        let scored_a = score_single_route(&route_a, false, &snapshot.corridors, &[]);
+        let scored_b = score_single_route(&route_b, true, &snapshot.corridors, &[]);
+        assert!(scored_b.effective_cost_s < scored_a.effective_cost_s);
+
+        // Also verify sub-corridor matching and synthesized learned route generation
+        let (sub_matches, _) = store
+            .find_matching_shortcuts(
+                &Point::new(-74.0752, 4.6548),
+                &Point::new(-74.0605, 4.6503),
+                colombia_hour_from_ms(211_000),
+            )
+            .await;
+        assert!(!sub_matches.is_empty());
+        let synth = synthesize_learned_route_bundle(
+            &sub_matches[0],
+            &Point::new(-74.0752, 4.6548),
+            &Point::new(-74.0605, 4.6503),
+        )
+        .unwrap();
+        assert!(synth.route_id.starts_with("learned-"));
+        assert!(synth.polyline.len() >= 2);
+        assert_eq!(synth.maneuvers.last().unwrap().maneuver_type, "arrive");
+
+        let _ = std::fs::remove_file(&temp_path);
+    }
+
+    #[tokio::test]
+    async fn cache_respects_ttl_and_max_age() {
+        let cache = TtlCache::new(16);
+        cache
+            .insert("k1".to_string(), "v1".to_string(), Duration::from_secs(60))
+            .await;
+        assert_eq!(cache.get("k1").await.as_deref(), Some("v1"));
+        assert_eq!(
+            cache
+                .get_within_age("k1", Some(Duration::from_secs(30)))
+                .await
+                .as_deref(),
+            Some("v1")
+        );
+        assert!(
+            cache
+                .get_within_age("k1", Some(Duration::from_nanos(1)))
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn http_endpoints_record_and_serve_learned_routes() {
+        let temp_path = std::env::temp_dir().join(format!(
+            "moto_http_test_{}.json",
+            current_epoch_ms()
+        ));
+        let _ = std::fs::remove_file(&temp_path);
+
+        let state = Arc::new(AppState {
+            http_client: reqwest::Client::new(),
+            google_cfg: None,
+            mapbox_token: String::new(),
+            llm_cfg: None,
+            apk_path: PathBuf::from("nonexistent.apk"),
+            places_cache: Arc::new(TtlCache::new(64)),
+            routes_cache: Arc::new(TtlCache::new(64)),
+            active_route_cache: Arc::new(TtlCache::new(64)),
+            route_cache_ttl: Duration::from_secs(300),
+            traffic_refresh_ttl: Duration::from_secs(300),
+            memory: Arc::new(RouteMemoryStore::load_or_new(temp_path.clone())),
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = build_router(state);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        let health: serde_json::Value = client
+            .get(format!("{base}/healthz"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(health["status"], "ok");
+        assert_eq!(health["capabilities"]["learned_routes"], true);
+
+        let trip_body = serde_json::json!({
+            "origin": { "coordinate_system": "WGS84", "longitude_deg": -74.080, "latitude_deg": 4.650 },
+            "destination": { "coordinate_system": "WGS84", "longitude_deg": -74.060, "latitude_deg": 4.650 },
+            "destination_name": "Trabajo",
+            "actual_duration_s": 240,
+            "deviated": true,
+            "points": [
+                { "longitude_deg": -74.080, "latitude_deg": 4.650, "speed_mps": 11.0, "timestamp_ms": 1000 },
+                { "longitude_deg": -74.075, "latitude_deg": 4.654, "speed_mps": 13.0, "timestamp_ms": 45000 },
+                { "longitude_deg": -74.068, "latitude_deg": 4.655, "speed_mps": 14.0, "timestamp_ms": 95000 },
+                { "longitude_deg": -74.060, "latitude_deg": 4.650, "speed_mps": 12.0, "timestamp_ms": 150000 }
+            ]
+        });
+        let rec_resp = client
+            .post(format!("{base}/v1/trips/record"))
+            .json(&trip_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rec_resp.status(), StatusCode::OK);
+        let rec_json: serde_json::Value = rec_resp.json().await.unwrap();
+        assert_eq!(rec_json["status"], "ok");
+
+        let learned: serde_json::Value = client
+            .get(format!("{base}/v1/trips/learned"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(learned["trips_count"], 1);
+
+        // Even with no external route provider configured, /v1/route-options serves the learned route!
+        let opts_body = serde_json::json!({
+            "protocol_version": 1,
+            "request_id": 42,
+            "origin": { "coordinate_system": "WGS84", "longitude_deg": -74.0802, "latitude_deg": 4.6501 },
+            "destination": { "coordinate_system": "WGS84", "longitude_deg": -74.0601, "latitude_deg": 4.6502 },
+            "is_reroute": false
+        });
+        let opts_resp = client
+            .post(format!("{base}/v1/route-options"))
+            .json(&opts_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(opts_resp.status(), StatusCode::OK);
+        let opts_json: serde_json::Value = opts_resp.json().await.unwrap();
+        assert_eq!(opts_json["request_id"], 42);
+        let route_id = opts_json["routes"][0]["route_id"].as_str().unwrap().to_string();
+        assert!(route_id.starts_with("learned-"));
+
+        // Traffic refresh request with previous_route_id hits active_route_cache (0 external API calls)
+        let refresh_body = serde_json::json!({
+            "protocol_version": 1,
+            "request_id": 43,
+            "origin": { "coordinate_system": "WGS84", "longitude_deg": -74.0802, "latitude_deg": 4.6501 },
+            "destination": { "coordinate_system": "WGS84", "longitude_deg": -74.0601, "latitude_deg": 4.6502 },
+            "is_reroute": false,
+            "previous_route_id": route_id
+        });
+        let refresh_resp = client
+            .post(format!("{base}/v1/routes"))
+            .json(&refresh_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refresh_resp.status(), StatusCode::OK);
+        let refresh_json: serde_json::Value = refresh_resp.json().await.unwrap();
+        assert_eq!(refresh_json["route"]["route_id"], route_id);
+
+        server.abort();
+        let _ = std::fs::remove_file(&temp_path);
+    }
 }

@@ -66,22 +66,6 @@ bool reentrant_sender(const moto::ble::Message& message,
   return true;
 }
 
-struct MusicSenderContext {
-  std::vector<moto::ble::DeviceCommand> commands;
-  std::vector<std::uint8_t> flags;
-};
-
-bool record_music_sender(const moto::ble::Message& message,
-                         std::uint8_t flags,
-                         void* context) {
-  auto* sender = static_cast<MusicSenderContext*>(context);
-  const auto* command = std::get_if<moto::ble::DeviceCommand>(&message);
-  if (command == nullptr) return false;
-  sender->commands.push_back(*command);
-  sender->flags.push_back(flags);
-  return true;
-}
-
 void test_sender_is_called_without_bridge_state_lock() {
   moto::nav::NavPresenter presenter;
   PhoneNavBridge bridge(presenter);
@@ -134,7 +118,7 @@ void test_navigation_and_touch_updates_are_serialized() {
     }
     for (int index = 0; index < kIterations; ++index) {
       moto::test::emit_page_change(
-          index % 2 == 0 ? MOTO_UI_PAGE_SPEED : MOTO_UI_PAGE_COMPASS);
+          index % 2 == 0 ? MOTO_UI_PAGE_SPEED : MOTO_UI_PAGE_NAVIGATION);
     }
   });
 
@@ -228,72 +212,46 @@ void test_phone_connection_lifecycle_reaches_the_ui() {
         MOTO_UI_PHONE_OFFLINE);
 }
 
-void test_music_capability_state_and_touch_commands() {
+void test_device_commands_and_media_message_compatibility() {
   moto::test::reset_phone_nav_bridge_probe();
   moto::nav::NavPresenter presenter;
   PhoneNavBridge bridge(presenter);
-  MusicSenderContext sender;
-  bridge.set_sender(record_music_sender, &sender);
   bridge.install_ui_callbacks();
   bridge.on_link_state(true);
 
-  moto::ble::ConnectionStatus ready;
-  ready.role = moto::ble::EndpointRole::Phone;
-  ready.state = moto::ble::ConnectionState::Starting;
-  ready.minimum_version = moto::ble::kProtocolVersion;
-  ready.maximum_version = moto::ble::kProtocolVersion;
-  ready.capabilities = moto::ble::CapabilityMediaState |
-                       moto::ble::CapabilityMusicCommands |
-                       moto::ble::CapabilityCommandAck;
-  ready.session_id = 4321;
-  CHECK(bridge.on_message(make_message(ready, 20)) ==
-        moto::ble::AckStatus::Ok);
-  pump(bridge);
-  CHECK(!moto::test::phone_nav_bridge_music_page_enabled());
-  ready.state = moto::ble::ConnectionState::Ready;
-  CHECK(bridge.on_message(make_message(ready, 21)) ==
-        moto::ble::AckStatus::Ok);
-  pump(bridge);
-  CHECK(moto::test::phone_nav_bridge_music_page_enabled());
-
   moto::ble::MediaState media;
-  media.flags = moto::ble::MediaConnected |
-                moto::ble::MediaPlaying |
-                moto::ble::MediaLikeAvailable;
-  media.track_token = 88;
-  media.position_s = 12;
-  media.duration_s = 240;
+  media.flags = moto::ble::MediaConnected | moto::ble::MediaPlaying;
   media.source_name = "APPLE MUSIC";
-  media.track_title = "夜间骑行";
-  media.artist_name = "MOTO GPS";
+  media.track_title = "Test";
+  media.artist_name = "Artist";
   CHECK(bridge.on_message(make_message(media, 22)) ==
         moto::ble::AckStatus::Ok);
-  pump(bridge);
-  CHECK(moto::test::phone_nav_bridge_media_connected());
-  CHECK(moto::test::phone_nav_bridge_media_playing());
-  CHECK(moto::test::phone_nav_bridge_media_like_available());
-  CHECK(moto::test::phone_nav_bridge_media_source() == "APPLE MUSIC");
-  CHECK(moto::test::phone_nav_bridge_media_title() == "夜间骑行");
-  CHECK(moto::test::phone_nav_bridge_media_artist() == "MOTO GPS");
 
-  moto::test::emit_music_command(MOTO_MUSIC_PREVIOUS);
-  moto::test::emit_music_command(MOTO_MUSIC_TOGGLE_PLAYBACK);
-  moto::test::emit_music_command(MOTO_MUSIC_NEXT);
-  moto::test::emit_music_command(MOTO_MUSIC_LIKE);
-  CHECK(sender.commands.size() == 4);
-  const moto::ble::DeviceCommandKind expected[] = {
-      moto::ble::DeviceCommandKind::MusicPrevious,
-      moto::ble::DeviceCommandKind::MusicTogglePlayback,
-      moto::ble::DeviceCommandKind::MusicNext,
-      moto::ble::DeviceCommandKind::MusicLike,
-  };
-  for (std::size_t index = 0; index < sender.commands.size(); ++index) {
-    CHECK(sender.commands[index].kind == expected[index]);
-    CHECK(sender.commands[index].page == moto::ble::DisplayPage::Music);
-    CHECK(sender.commands[index].command_id == index + 1);
-    CHECK((sender.flags[index] & moto::ble::AckRequested) != 0U);
-    CHECK((sender.flags[index] & moto::ble::Urgent) != 0U);
-  }
+  moto::test::emit_page_change(MOTO_UI_PAGE_DEVICE);
+  CHECK(moto::test::phone_nav_bridge_current_page() == MOTO_UI_PAGE_DEVICE);
+
+  CHECK(moto::test::phone_nav_bridge_board_brightness() == 100);
+  moto::test::emit_device_command(MOTO_DEVICE_CMD_BRIGHTNESS_DOWN);
+  CHECK(moto::test::phone_nav_bridge_board_brightness() == 75);
+  CHECK(moto::test::phone_nav_bridge_last_device_state().brightness_percent == 75);
+  moto::test::emit_device_command(MOTO_DEVICE_CMD_BRIGHTNESS_UP);
+  CHECK(moto::test::phone_nav_bridge_board_brightness() == 100);
+
+  moto::test::emit_device_command(MOTO_DEVICE_CMD_TOGGLE_DEMO);
+  pump(bridge);
+  CHECK(moto::test::phone_nav_bridge_last_demo_active());
+  CHECK(moto::test::phone_nav_bridge_current_page() == MOTO_UI_PAGE_NAVIGATION);
+  CHECK(moto::test::phone_nav_bridge_last_device_state().demo_active == 1);
+
+  moto::test::emit_device_command(MOTO_DEVICE_CMD_TOGGLE_DEMO);
+  pump(bridge);
+  CHECK(!moto::test::phone_nav_bridge_last_demo_active());
+  CHECK(moto::test::phone_nav_bridge_last_device_state().demo_active == 0);
+
+  CHECK(!bridge.consume_power_off_request());
+  moto::test::emit_device_command(MOTO_DEVICE_CMD_POWER_OFF);
+  CHECK(bridge.consume_power_off_request());
+  CHECK(!bridge.consume_power_off_request());
 }
 
 void test_demo_uses_the_production_presenter_path() {
@@ -539,13 +497,26 @@ void test_imu_presentation_preserves_40hz_phase_and_stale_course_is_ignored() {
   // The IMU is usually ready before BLE. Its relative zero cannot become the
   // absolute heading when the phone finally connects.
   bridge.on_imu_sample(0.0F, 1);
+  moto::ble::RouteGeometry geometry;
+  geometry.route_token = 91;
+  geometry.route_generation = 1;
+  geometry.total_point_count = 2;
+  geometry.view_origin = {36'670'000, 117'130'000};
+  geometry.points = {
+      geometry.view_origin,
+      {36'671'000, 117'130'000},
+  };
+  CHECK(bridge.on_message(make_message(geometry, 1)) == moto::ble::AckStatus::Ok);
+
   moto::ble::NavigationSnapshot navigation;
   navigation.state = moto::ble::NavigationState::Navigating;
-  navigation.display_page = moto::ble::DisplayPage::Compass;
-  navigation.flags = moto::ble::NavigationHasFix;
+  navigation.display_page = moto::ble::DisplayPage::Navigation;
+  navigation.flags = moto::ble::NavigationHasFix | moto::ble::NavigationHasRouteView;
+  navigation.route_token = 91;
+  navigation.route_generation = 1;
   navigation.heading_cdeg = 9'000;
   navigation.speed_deci_kph = 360;
-  CHECK(bridge.on_message(make_message(navigation, 1)) == moto::ble::AckStatus::Ok);
+  CHECK(bridge.on_message(make_message(navigation, 2)) == moto::ble::AckStatus::Ok);
   pump(bridge);
   CHECK(moto::test::phone_nav_bridge_last_heading_deg() == 90);
 
@@ -559,7 +530,7 @@ void test_imu_presentation_preserves_40hz_phase_and_stale_course_is_ignored() {
   const auto before_stale = moto::test::phone_nav_bridge_last_heading_deg();
   navigation.heading_cdeg = 27'000;
   navigation.flags |= moto::ble::NavigationGnssStale;
-  CHECK(bridge.on_message(make_message(navigation, 2)) == moto::ble::AckStatus::Ok);
+  CHECK(bridge.on_message(make_message(navigation, 3)) == moto::ble::AckStatus::Ok);
   pump(bridge);
   CHECK(moto::test::phone_nav_bridge_last_heading_deg() == before_stale);
 }
@@ -571,7 +542,7 @@ int main() {
   test_navigation_and_touch_updates_are_serialized();
   test_ble_submission_never_waits_for_lvgl_and_retries_latest_state();
   test_phone_connection_lifecycle_reaches_the_ui();
-  test_music_capability_state_and_touch_commands();
+  test_device_commands_and_media_message_compatibility();
   test_demo_uses_the_production_presenter_path();
   test_ios_demo_token_attaches_context_and_live_route_clears_it();
   test_map_scene_atomically_replaces_roads_and_buildings_at_capacity();

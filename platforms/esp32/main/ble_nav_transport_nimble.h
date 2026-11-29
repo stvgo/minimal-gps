@@ -53,7 +53,7 @@ class BleNavTransport {
   // protocol message plus a few session/navigation frames so MapScene cannot
   // overflow the queue merely because its decoder has not run yet.
   static constexpr std::size_t kRxQueueDepth =
-      kMaximumFramesPerMessage + 4U;
+      kMaximumFramesPerMessage + 16U;
 
   struct RxPacket {
     std::uint32_t connection_epoch = 0;
@@ -102,9 +102,10 @@ class BleNavTransport {
   QueueHandle_t rx_queue_ = nullptr;
   SemaphoreHandle_t tx_mutex_ = nullptr;
   TaskHandle_t rx_task_handle_ = nullptr;
-  moto::ble::Reassembler reassembler_{};
+  moto::ble::Reassembler reassembler_{moto::ble::ReassemblerConfig{
+      moto::ble::kDefaultMaxMessageSize, 3'500, true}};
   moto::ble::SequenceGenerator tx_sequence_{};
-  moto::ble::LinkWatchdog watchdog_{3'500};
+  moto::ble::LinkWatchdog watchdog_{8'000};
   PendingAck pending_ack_{};
   std::atomic<std::uint16_t> connection_handle_{kNoConnection};
   // Written by NimBLE while registering the static GATT table, before the
@@ -123,6 +124,8 @@ class BleNavTransport {
   std::atomic<bool> connected_{false};
   std::atomic<bool> encrypted_{false};
   std::atomic<bool> subscribed_{false};
+  std::atomic<bool> advertising_{false};
+  std::atomic<std::uint32_t> last_adv_attempt_ms_{0};
   std::uint8_t own_address_type_ = 0;
   std::uint16_t last_rx_ack_sequence_ = 0;
   std::uint16_t last_rx_ack_command_id_ = 0;

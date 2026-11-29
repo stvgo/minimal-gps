@@ -652,7 +652,9 @@ fn anchor_route_to_origin(mut bundle: RouteBundle, origin: &Point) -> RouteBundl
         .insert(0, Point::new(origin.longitude_deg, origin.latitude_deg));
     bundle.total_distance_m += gap_m;
     for maneuver in &mut bundle.maneuvers {
-        maneuver.route_offset_m += gap_m;
+        if !(maneuver.route_offset_m <= 1.0 && maneuver.maneuver_type == "continue") {
+            maneuver.route_offset_m += gap_m;
+        }
     }
     for seg in &mut bundle.traffic {
         seg.start_offset_m += gap_m;
@@ -972,11 +974,125 @@ mod tests {
         assert_eq!(r.polyline.len(), 3);
         assert_eq!(r.maneuvers.len(), 3); // 2 steps + synthetic arrive
         assert_eq!(r.maneuvers[0].road_name, "Av. Carrera 15");
+        assert_eq!(r.maneuvers[0].maneuver_type, "continue");
+        assert_eq!(r.maneuvers[0].route_offset_m, 0.0);
         assert_eq!(r.maneuvers[1].maneuver_type, "right");
         assert_eq!(r.maneuvers[1].road_name, "Calle 85");
+        assert_eq!(r.maneuvers[1].route_offset_m, 1800.0);
         assert_eq!(r.maneuvers[2].maneuver_type, "arrive");
+        assert_eq!(r.maneuvers[2].route_offset_m, 3200.0);
         // ratio = 480/360 = 1.33 -> slow
         assert_eq!(r.traffic[0].level, "slow");
+    }
+
+    #[test]
+    fn google_routes_places_alternating_turns_at_step_start_locations() {
+        // North 500m -> East 400m -> North 300m
+        let p0 = (-74.0500, 4.6500);
+        let p1 = (-74.0500, 4.6545);
+        let p2 = (-74.0464, 4.6545);
+        let p3 = (-74.0464, 4.6572);
+
+        let json = serde_json::json!({
+            "routes": [{
+                "distanceMeters": 1200,
+                "duration": "180s",
+                "staticDuration": "180s",
+                "polyline": {
+                    "geoJsonLinestring": {
+                        "type": "LineString",
+                        "coordinates": [
+                            [p0.0, p0.1],
+                            [p1.0, p1.1],
+                            [p2.0, p2.1],
+                            [p3.0, p3.1]
+                        ]
+                    }
+                },
+                "legs": [{
+                    "steps": [
+                        {
+                            "distanceMeters": 500,
+                            "startLocation": { "latLng": { "latitude": p0.1, "longitude": p0.0 } },
+                            "navigationInstruction": {
+                                "maneuver": "DEPART",
+                                "instructions": "Continúa al norte por Cra 15"
+                            }
+                        },
+                        {
+                            "distanceMeters": 400,
+                            "startLocation": { "latLng": { "latitude": p1.1, "longitude": p1.0 } },
+                            "navigationInstruction": {
+                                "maneuver": "TURN_RIGHT",
+                                "instructions": "Gira a la derecha hacia Calle 80"
+                            }
+                        },
+                        {
+                            "distanceMeters": 300,
+                            "startLocation": { "latLng": { "latitude": p2.1, "longitude": p2.0 } },
+                            "navigationInstruction": {
+                                "maneuver": "TURN_LEFT",
+                                "instructions": "Gira a la izquierda hacia Cra 11"
+                            }
+                        }
+                    ]
+                }]
+            }]
+        });
+
+        let routes = google_maps::parse_routes_response(&json, "gm").unwrap();
+        let r = &routes[0];
+        assert_eq!(r.maneuvers.len(), 4);
+        assert_eq!(r.maneuvers[0].maneuver_type, "continue");
+        assert_eq!(r.maneuvers[0].route_offset_m, 0.0);
+        assert_eq!(r.maneuvers[1].maneuver_type, "right");
+        assert!((r.maneuvers[1].route_offset_m - 500.0).abs() <= 5.0);
+        assert_eq!(r.maneuvers[2].maneuver_type, "left");
+        assert!((r.maneuvers[2].route_offset_m - 900.0).abs() <= 5.0);
+        assert_eq!(r.maneuvers[3].maneuver_type, "arrive");
+        assert_eq!(r.maneuvers[3].route_offset_m, 1200.0);
+    }
+
+    #[test]
+    fn mapbox_routes_places_maneuvers_at_step_start() {
+        let json = serde_json::json!({
+            "routes": [{
+                "distance": 900.0,
+                "duration": 120.0,
+                "geometry": {
+                    "coordinates": [[-74.05, 4.65], [-74.05, 4.655], [-74.045, 4.655]]
+                },
+                "legs": [{
+                    "steps": [
+                        {
+                            "distance": 500.0,
+                            "name": "Cra 15",
+                            "maneuver": { "type": "depart", "modifier": "straight", "instruction": "Sigue" }
+                        },
+                        {
+                            "distance": 400.0,
+                            "name": "Calle 80",
+                            "maneuver": { "type": "turn", "modifier": "left", "instruction": "Gira a la izquierda" }
+                        },
+                        {
+                            "distance": 0.0,
+                            "name": "Calle 80",
+                            "maneuver": { "type": "arrive", "instruction": "Llegaste" }
+                        }
+                    ]
+                }]
+            }]
+        });
+        let routes = mapbox_fallback::parse_mapbox_routes(&json).unwrap();
+        assert_eq!(routes.len(), 1);
+        let m = &routes[0].maneuvers;
+        assert_eq!(m.len(), 3);
+        assert_eq!(m[0].maneuver_type, "continue");
+        assert_eq!(m[0].route_offset_m, 0.0);
+        assert_eq!(m[1].maneuver_type, "left");
+        assert_eq!(m[1].route_offset_m, 500.0);
+        assert_eq!(m[2].maneuver_type, "arrive");
+        assert_eq!(m[2].route_offset_m, 900.0);
     }
 
     #[test]
@@ -1300,14 +1416,24 @@ mod tests {
             total_distance_m: 556.0,
             total_duration_s: 60,
             polyline: vec![road_start, road_end],
-            maneuvers: vec![Maneuver {
-                id: 1,
-                maneuver_type: "right".to_string(),
-                route_offset_m: 556.0,
-                road_name: "Cra 15".to_string(),
-                instruction: "Gira a la derecha".to_string(),
-                roundabout_exit: 0,
-            }],
+            maneuvers: vec![
+                Maneuver {
+                    id: 1,
+                    maneuver_type: "continue".to_string(),
+                    route_offset_m: 0.0,
+                    road_name: "Cra 15".to_string(),
+                    instruction: "Continúa por Cra 15".to_string(),
+                    roundabout_exit: 0,
+                },
+                Maneuver {
+                    id: 2,
+                    maneuver_type: "right".to_string(),
+                    route_offset_m: 556.0,
+                    road_name: "Calle 85".to_string(),
+                    instruction: "Gira a la derecha".to_string(),
+                    roundabout_exit: 0,
+                },
+            ],
             traffic: vec![TrafficSegment {
                 start_offset_m: 0.0,
                 end_offset_m: 556.0,
@@ -1319,7 +1445,8 @@ mod tests {
         assert!(min_distance_to_polyline_m(&parked_indoors, &anchored.polyline) < 1.0);
         assert_eq!(anchored.polyline.len(), 3);
         assert!(anchored.total_distance_m > 595.0);
-        assert!(anchored.maneuvers[0].route_offset_m > 595.0);
+        assert_eq!(anchored.maneuvers[0].route_offset_m, 0.0);
+        assert!(anchored.maneuvers[1].route_offset_m > 595.0);
         assert_eq!(anchored.traffic.len(), 2);
         assert_eq!(anchored.traffic[0].start_offset_m, 0.0);
         assert!(anchored.route_id.starts_with("gm-abc-"));

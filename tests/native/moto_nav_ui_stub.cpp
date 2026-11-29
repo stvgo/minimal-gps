@@ -13,6 +13,7 @@ std::string applied_next_road_name;
 
 extern "C" void moto_nav_ui_create(void) {}
 extern "C" void moto_nav_ui_show_boot_screen(void) {}
+extern "C" void moto_nav_ui_show_power_off_screen(void) {}
 
 extern "C" void moto_nav_ui_set_state(const moto_ui_state_t* state) {
   if (state == nullptr) {
@@ -42,10 +43,9 @@ extern "C" moto_ui_page_t moto_nav_ui_get_page(void) {
 extern "C" void moto_nav_ui_set_page_change_callback(
     moto_page_change_callback_t,
     void*) {}
-extern "C" void moto_nav_ui_set_music_state(const moto_music_state_t*) {}
-extern "C" void moto_nav_ui_set_music_page_enabled(uint8_t) {}
-extern "C" void moto_nav_ui_set_music_command_callback(
-    moto_music_command_callback_t,
+extern "C" void moto_nav_ui_set_device_state(const moto_device_state_t*) {}
+extern "C" void moto_nav_ui_set_device_command_callback(
+    moto_device_command_callback_t,
     void*) {}
 extern "C" void moto_nav_ui_set_demo_active(uint8_t) {}
 extern "C" void moto_nav_ui_set_demo_change_callback(

@@ -46,6 +46,27 @@ void demo_tick_task(void* context) {
   }
 }
 
+void perform_power_off() {
+  if (board_port_lock(UINT32_MAX)) {
+    moto_nav_ui_show_power_off_screen();
+    board_port_unlock();
+  }
+  vTaskDelay(pdMS_TO_TICKS(300));
+  const esp_err_t result = board_port_power_off();
+  if (result != ESP_OK) {
+    ESP_LOGE(kTag, "AXP2101 software power-off failed: %s",
+             esp_err_to_name(result));
+  }
+
+  vTaskDelay(pdMS_TO_TICKS(500));
+  while (board_port_power_button_pressed()) {
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+  ESP_ERROR_CHECK(esp_sleep_enable_ext1_wakeup_io(
+      1ULL << 3, ESP_EXT1_WAKEUP_ANY_HIGH));
+  esp_deep_sleep_start();
+}
+
 void buttons_task(void* context) {
   auto* bridge = static_cast<PhoneNavBridge*>(context);
   std::uint64_t pwr_pressed_since_ms = 0;
@@ -61,6 +82,11 @@ void buttons_task(void* context) {
   while (true) {
     const std::uint64_t now_ms =
         static_cast<std::uint64_t>(esp_timer_get_time()) / 1'000U;
+
+    if (bridge != nullptr && bridge->consume_power_off_request()) {
+      ESP_LOGI(kTag, "UI power-off requested; shutting down");
+      perform_power_off();
+    }
 
     if (now_ms - last_device_info_update_ms >= 2000) {
       last_device_info_update_ms = now_ms;
@@ -92,24 +118,7 @@ void buttons_task(void* context) {
         ESP_LOGI(kTag, "PWR press detected");
       } else if (now_ms - pwr_pressed_since_ms >= kPowerHoldMs) {
         ESP_LOGI(kTag, "PWR held for 3 seconds; requesting shutdown");
-        if (board_port_lock(UINT32_MAX)) {
-          moto_nav_ui_show_power_off_screen();
-          board_port_unlock();
-        }
-        vTaskDelay(pdMS_TO_TICKS(300));
-        const esp_err_t result = board_port_power_off();
-        if (result != ESP_OK) {
-          ESP_LOGE(kTag, "AXP2101 software power-off failed: %s",
-                   esp_err_to_name(result));
-        }
-
-        vTaskDelay(pdMS_TO_TICKS(500));
-        while (board_port_power_button_pressed()) {
-          vTaskDelay(pdMS_TO_TICKS(20));
-        }
-        ESP_ERROR_CHECK(esp_sleep_enable_ext1_wakeup_io(
-            1ULL << 3, ESP_EXT1_WAKEUP_ANY_HIGH));
-        esp_deep_sleep_start();
+        perform_power_off();
       }
     }
 
@@ -208,7 +217,6 @@ extern "C" void app_main(void) {
   static const moto::nav::NavSnapshot initial_snapshot{};
   presenter.update(initial_snapshot);
   presenter.apply_to_lvgl();
-  moto_nav_ui_set_music_page_enabled(1);
   phone_bridge.install_ui_callbacks();
   phone_bridge.update_device_info();
   board_port_unlock();
@@ -242,7 +250,7 @@ extern "C" void app_main(void) {
                           nullptr, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
     ESP_LOGW(kTag, "navigation demo task could not start");
   }
-  if (xTaskCreateWithCaps(buttons_task, "moto_buttons", 4'096, &phone_bridge, 3,
+  if (xTaskCreateWithCaps(buttons_task, "moto_buttons", 6'144, &phone_bridge, 3,
                           nullptr, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
     ESP_LOGW(kTag, "buttons task could not start");
   }

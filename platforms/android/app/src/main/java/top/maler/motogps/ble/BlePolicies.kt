@@ -118,6 +118,7 @@ class BleHandshakeGate(localMaximumFrameSize: Int) {
         const val PROTOCOL_VERSION = 1
         const val MINIMUM_FRAME_SIZE = 13
         const val MAXIMUM_FRAME_SIZE = 512
+        const val CAPABILITY_MEDIA_STATE = 1L shl 3
         const val CAPABILITY_MAP_SCENE = 1L shl 7
 
         /** navigation, route geometry, traffic, touch commands, command ACK. */
@@ -242,5 +243,10 @@ class BleMapSceneDelivery {
     fun queueWasDiscarded() {
         pending = null
         acknowledgedRevision = null
+    }
+
+    fun resetForRetry() {
+        pending = null
+        timeoutCount = 0
     }
 }

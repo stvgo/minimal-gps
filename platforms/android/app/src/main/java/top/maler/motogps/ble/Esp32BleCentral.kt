@@ -108,6 +108,8 @@ class Esp32BleCentral(
     private var rxWriteWithoutResponse = false
     private var localMaximumFrameSize = DEFAULT_FRAME_SIZE
     private var connectingFromKnownAddress = false
+    private var knownConnectFailures = 0
+    private var requiresFreshDiscovery = false
     private var subscribeAttempts = 0
     private var reconnectAttempt = 0
     private var reconnectJob: Job? = null
@@ -119,6 +121,8 @@ class Esp32BleCentral(
         engine.onProtocolReady = {
             phase = Phase.READY
             reconnectAttempt = 0
+            knownConnectFailures = 0
+            requiresFreshDiscovery = false
             stageTimeoutJob?.cancel()
             snapshot = snapshot.copy(connection = BleDeviceSnapshot.Connection.Connected(deviceName()), negotiatedProtocol = "V1")
         }
@@ -155,6 +159,8 @@ class Esp32BleCentral(
 
     fun disconnect() {
         shouldMaintainConnection = false
+        knownConnectFailures = 0
+        requiresFreshDiscovery = false
         reconnectJob?.cancel()
         reconnectJob = null
         stageTimeoutJob?.cancel()
@@ -178,12 +184,15 @@ class Esp32BleCentral(
 
     private fun connectKnownDeviceOrScan() {
         if (!shouldMaintainConnection || gatt != null) return
-        val known = preferences.getString(KNOWN_ADDRESS_KEY, null)
-        val adapter = adapter
-        if (known != null && adapter != null && BluetoothAdapter.checkBluetoothAddress(known)) {
-            attachAndConnect(adapter.getRemoteDevice(known), fromKnownAddress = true)
-            return
+        if (!requiresFreshDiscovery) {
+            val known = preferences.getString(KNOWN_ADDRESS_KEY, null)
+            val adapter = adapter
+            if (known != null && adapter != null && BluetoothAdapter.checkBluetoothAddress(known)) {
+                attachAndConnect(adapter.getRemoteDevice(known), fromKnownAddress = true)
+                return
+            }
         }
+        requiresFreshDiscovery = false
         startScan()
     }
 
@@ -246,6 +255,7 @@ class Esp32BleCentral(
 
     private fun attachAndConnect(target: BluetoothDevice, fromKnownAddress: Boolean) {
         if (!shouldMaintainConnection) return
+        requiresFreshDiscovery = false
         stopScan()
         stageTimeoutJob?.cancel()
         device = target
@@ -254,9 +264,16 @@ class Esp32BleCentral(
         snapshot = snapshot.copy(connection = BleDeviceSnapshot.Connection.Connecting(deviceName()))
         gatt = target.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
         startStageTimeout(CONNECT_TIMEOUT_MS) {
-            // A stale remembered address can stay pending forever and block
-            // discovery of a replacement screen; forget it and scan.
-            if (connectingFromKnownAddress) forgetKnownDevice()
+            if (connectingFromKnownAddress) {
+                knownConnectFailures += 1
+                // Keep the remembered MAC across brief dropouts and alternate
+                // one scan window; only forget it after repeated failures.
+                if (knownConnectFailures >= 3) {
+                    forgetKnownDevice()
+                    knownConnectFailures = 0
+                }
+                requiresFreshDiscovery = true
+            }
             recoverFromTransportError("连接设备超时，正在重新扫描")
         }
     }
@@ -640,7 +657,7 @@ class Esp32BleCentral(
         private const val SCAN_WINDOW_MS = 20_000L
         private const val GATT_INSUFFICIENT_AUTHENTICATION = 0x05
         private const val GATT_INSUFFICIENT_ENCRYPTION = 0x0F
-        private val RECONNECT_DELAYS_S = longArrayOf(1, 2, 4, 8, 15, 30)
+        private val RECONNECT_DELAYS_S = longArrayOf(1, 2, 4, 8, 12, 15)
         private val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
     }
 }

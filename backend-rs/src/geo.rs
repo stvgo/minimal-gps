@@ -43,7 +43,7 @@ pub fn cumulative_distances_m(points: &[Point]) -> Vec<f64> {
     out
 }
 
-pub fn point_to_segment_distance_m(p: &Point, a: &Point, b: &Point) -> f64 {
+pub fn point_to_segment_projection_m(p: &Point, a: &Point, b: &Point) -> (f64, f64) {
     let ref_lat = ((a.latitude_deg + b.latitude_deg + p.latitude_deg) / 3.0).to_radians();
     let cos_lat = ref_lat.cos();
     let ax = (a.longitude_deg - p.longitude_deg).to_radians() * cos_lat * EARTH_RADIUS_M;
@@ -55,12 +55,16 @@ pub fn point_to_segment_distance_m(p: &Point, a: &Point, b: &Point) -> f64 {
     let dy = by - ay;
     let len_sq = dx * dx + dy * dy;
     if len_sq <= 1e-6 {
-        return (ax * ax + ay * ay).sqrt();
+        return ((ax * ax + ay * ay).sqrt(), 0.0);
     }
     let t = (-(ax * dx + ay * dy) / len_sq).clamp(0.0, 1.0);
     let px = ax + t * dx;
     let py = ay + t * dy;
-    (px * px + py * py).sqrt()
+    ((px * px + py * py).sqrt(), t)
+}
+
+pub fn point_to_segment_distance_m(p: &Point, a: &Point, b: &Point) -> f64 {
+    point_to_segment_projection_m(p, a, b).0
 }
 
 pub fn min_distance_to_polyline_m(p: &Point, line: &[Point]) -> f64 {

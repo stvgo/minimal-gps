@@ -211,19 +211,17 @@ moto::nav::DisplayPage map_page(moto::ble::DisplayPage page) {
   using In = moto::ble::DisplayPage;
   using Out = moto::nav::DisplayPage;
   switch (page) {
-    case In::Navigation: return Out::Navigation;
     case In::Speed: return Out::Speed;
-    case In::Compass: return Out::Compass;
-    case In::Music: return Out::Music;
+    case In::Navigation:
+    case In::Compass:
+    case In::Music:
+    default: return Out::Navigation;
   }
-  return Out::Navigation;
 }
 
 moto::ble::DisplayPage map_page(moto_ui_page_t page) {
   switch (page) {
     case MOTO_UI_PAGE_SPEED: return moto::ble::DisplayPage::Speed;
-    case MOTO_UI_PAGE_COMPASS: return moto::ble::DisplayPage::Compass;
-    case MOTO_UI_PAGE_MUSIC: return moto::ble::DisplayPage::Music;
     case MOTO_UI_PAGE_DEVICE:
     case MOTO_UI_PAGE_NAVIGATION:
     case MOTO_UI_PAGE_COUNT:
@@ -234,8 +232,6 @@ moto::ble::DisplayPage map_page(moto_ui_page_t page) {
 moto::nav::DisplayPage map_nav_page(moto_ui_page_t page) {
   switch (page) {
     case MOTO_UI_PAGE_SPEED: return moto::nav::DisplayPage::Speed;
-    case MOTO_UI_PAGE_COMPASS: return moto::nav::DisplayPage::Compass;
-    case MOTO_UI_PAGE_MUSIC: return moto::nav::DisplayPage::Music;
     case MOTO_UI_PAGE_DEVICE: return moto::nav::DisplayPage::Device;
     case MOTO_UI_PAGE_NAVIGATION:
     case MOTO_UI_PAGE_COUNT:
@@ -298,7 +294,6 @@ void PhoneNavBridge::set_sender(SendCallback callback,
 
 void PhoneNavBridge::install_ui_callbacks() {
   moto_nav_ui_set_page_change_callback(page_changed, this);
-  moto_nav_ui_set_music_command_callback(music_command, this);
   moto_nav_ui_set_demo_change_callback(demo_changed, this);
   moto_nav_ui_set_device_command_callback(device_command, this);
 }
@@ -353,15 +348,9 @@ void PhoneNavBridge::on_link_state(bool active) {
       clear_map_context(phone_snapshot);
       heading_fusion_.reset();
       last_motion_present_ms_ = 0;
-      music_page_enabled_ = true;
-      media_state_ = {};
-      media_state_.source_name = "Phone";
-      media_state_.track_title = "Waiting for media";
     }
   }
-  const std::uint32_t flags = static_cast<std::uint32_t>(RenderNavigation) |
-      (active ? 0U : static_cast<std::uint32_t>(RenderMedia));
-  request_render(flags);
+  request_render(RenderNavigation);
 }
 
 void PhoneNavBridge::on_imu_sample(float heading_rate_dps,
@@ -377,8 +366,7 @@ void PhoneNavBridge::on_imu_sample(float heading_rate_dps,
     // The QMI8658 runs at 125 Hz. Reproject at the display's unified 40 Hz
     // cadence; requests still coalesce if one physical refresh runs long.
     if (sample_ms - last_motion_present_ms_ >= 25 &&
-        (snapshot_.has_route_view ||
-         snapshot_.display_page == moto::nav::DisplayPage::Compass)) {
+        snapshot_.has_route_view) {
       // Preserve the 25 ms phase. Setting this to sample_ms quantizes every
       // interval to four 8 ms samples (32 ms), silently reducing 40 to 31 Hz.
       last_motion_present_ms_ +=
@@ -507,6 +495,15 @@ void PhoneNavBridge::set_demo_active(bool active) {
   present_navigation();
 }
 
+bool PhoneNavBridge::is_demo_active() const noexcept {
+  const std::lock_guard<std::mutex> lock(state_mutex_);
+  return demo_active_;
+}
+
+bool PhoneNavBridge::consume_power_off_request() noexcept {
+  return power_off_requested_.exchange(false, std::memory_order_acq_rel);
+}
+
 moto::ble::AckStatus PhoneNavBridge::on_message(
     const moto::ble::ReassembledMessage& message) {
   const auto decoded = moto::ble::decode_message(
@@ -528,15 +525,9 @@ moto::ble::AckStatus PhoneNavBridge::on_message(
               value.maximum_version < moto::ble::kProtocolVersion) {
             return moto::ble::AckStatus::Unsupported;
           }
-          const std::uint32_t required_media =
-              moto::ble::CapabilityMediaState |
-              moto::ble::CapabilityMusicCommands;
-          const bool media = value.state == moto::ble::ConnectionState::Ready &&
-              (value.capabilities & required_media) == required_media;
           {
             const std::lock_guard<std::mutex> lock(state_mutex_);
             phone_session_id_ = value.session_id;
-            music_page_enabled_ = media;
             switch (value.state) {
               case moto::ble::ConnectionState::Ready:
                 ui_phone_connection_ = MOTO_UI_PHONE_ONLINE;
@@ -569,7 +560,7 @@ moto::ble::AckStatus PhoneNavBridge::on_message(
             std::is_same_v<T, moto::ble::TrafficDeviation>) {
           consume_traffic(value);
         } else if constexpr (std::is_same_v<T, moto::ble::MediaState>) {
-          consume_media(value);
+          // Music UI removed on device; acknowledge cleanly for peer compatibility.
         } else if constexpr (std::is_same_v<T, moto::ble::MapScene>) {
           return consume_map_scene(value);
         } else if constexpr (std::is_same_v<T, moto::ble::Ack>) {
@@ -790,14 +781,6 @@ void PhoneNavBridge::consume_traffic(
   present_navigation();
 }
 
-void PhoneNavBridge::consume_media(const moto::ble::MediaState& input) {
-  {
-    const std::lock_guard<std::mutex> lock(state_mutex_);
-    media_state_ = input;
-  }
-  request_render(RenderMedia);
-}
-
 moto::ble::AckStatus PhoneNavBridge::consume_map_scene(
     const moto::ble::MapScene& input) {
   std::size_t road_point_count = 0;
@@ -942,7 +925,6 @@ void PhoneNavBridge::render_pending() {
 
   const bool navigation = (requested & RenderNavigation) != 0U;
   const bool motion = !navigation && (requested & RenderMotion) != 0U;
-  const bool media = (requested & RenderMedia) != 0U;
   {
     const std::lock_guard<std::mutex> lock(state_mutex_);
     if (navigation || motion) {
@@ -951,10 +933,6 @@ void PhoneNavBridge::render_pending() {
     if (navigation) {
       render_phone_connection_ = ui_phone_connection_;
       render_demo_active_ = demo_active_;
-      render_music_page_enabled_ = music_page_enabled_;
-    }
-    if (media) {
-      render_media_state_ = media_state_;
     }
   }
 
@@ -980,26 +958,9 @@ void PhoneNavBridge::render_pending() {
   if (navigation) {
     moto_nav_ui_set_phone_connection(render_phone_connection_);
     moto_nav_ui_set_demo_active(render_demo_active_ ? 1U : 0U);
-    moto_nav_ui_set_music_page_enabled(
-        render_music_page_enabled_ ? 1U : 0U);
     presenter_.apply_to_lvgl();
   } else if (motion) {
     moto_nav_ui_set_motion_state(&presenter_.ui_state());
-  }
-  if (media) {
-    moto_music_state_t state{};
-    state.source_name = render_media_state_.source_name.c_str();
-    state.track_title = render_media_state_.track_title.c_str();
-    state.artist_name = render_media_state_.artist_name.c_str();
-    state.connected =
-        (render_media_state_.flags & moto::ble::MediaConnected) != 0U;
-    state.playing =
-        (render_media_state_.flags & moto::ble::MediaPlaying) != 0U;
-    state.like_available =
-        (render_media_state_.flags & moto::ble::MediaLikeAvailable) != 0U;
-    state.liked =
-        (render_media_state_.flags & moto::ble::MediaLiked) != 0U;
-    moto_nav_ui_set_music_state(&state);
   }
   board_port_unlock();
 }
@@ -1020,9 +981,6 @@ void PhoneNavBridge::run_renderer() {
 void PhoneNavBridge::cycle_page() {
   moto_ui_page_t current = moto_nav_ui_get_page();
   auto next = static_cast<moto_ui_page_t>((static_cast<int>(current) + 1) % MOTO_UI_PAGE_COUNT);
-  if (!music_page_enabled_ && next == MOTO_UI_PAGE_MUSIC) {
-    next = static_cast<moto_ui_page_t>((static_cast<int>(next) + 1) % MOTO_UI_PAGE_COUNT);
-  }
   page_changed(next, this);
 }
 
@@ -1035,11 +993,6 @@ void PhoneNavBridge::page_changed(moto_ui_page_t page, void* context) {
   }
   self->present_navigation();
   self->send_page_command(page);
-}
-
-void PhoneNavBridge::music_command(moto_music_command_t command,
-                                   void* context) {
-  static_cast<PhoneNavBridge*>(context)->send_music_command(command);
 }
 
 void PhoneNavBridge::demo_changed(uint8_t enabled, void* context) {
@@ -1055,18 +1008,28 @@ void PhoneNavBridge::device_command(moto_device_command_t command,
       self->update_device_info();
       break;
     }
-    case MOTO_DEVICE_CMD_VOL_DOWN: {
-      if (self->volume_percent_ >= 10) {
-        self->volume_percent_ -= 10;
+    case MOTO_DEVICE_CMD_BRIGHTNESS_DOWN: {
+      board_port_step_brightness(-1);
+      self->update_device_info();
+      break;
+    }
+    case MOTO_DEVICE_CMD_BRIGHTNESS_UP: {
+      board_port_step_brightness(1);
+      self->update_device_info();
+      break;
+    }
+    case MOTO_DEVICE_CMD_TOGGLE_DEMO: {
+      const bool next_demo = !self->is_demo_active();
+      self->set_demo_active(next_demo);
+      if (next_demo) {
+        moto_nav_ui_set_page(MOTO_UI_PAGE_NAVIGATION);
+        page_changed(MOTO_UI_PAGE_NAVIGATION, self);
       }
       self->update_device_info();
       break;
     }
-    case MOTO_DEVICE_CMD_VOL_UP: {
-      if (self->volume_percent_ <= 90) {
-        self->volume_percent_ += 10;
-      }
-      self->update_device_info();
+    case MOTO_DEVICE_CMD_POWER_OFF: {
+      self->power_off_requested_.store(true, std::memory_order_release);
       break;
     }
   }
@@ -1082,10 +1045,10 @@ void PhoneNavBridge::update_device_info() {
   dev.battery_present = bat.is_connected ? 1 : 0;
   dev.battery_voltage_mv = bat.voltage_mv;
   dev.brightness_percent = board_port_get_brightness();
-  dev.volume_percent = volume_percent_;
   {
     const std::lock_guard<std::mutex> lock(state_mutex_);
     dev.ble_connected = link_active_ ? 1 : 0;
+    dev.demo_active = demo_active_ ? 1 : 0;
   }
 #ifdef ESP_PLATFORM
   dev.free_heap_kb = static_cast<uint32_t>(esp_get_free_heap_size() / 1024U);
@@ -1107,26 +1070,6 @@ void PhoneNavBridge::send_page_command(moto_ui_page_t page) {
   command.kind = moto::ble::DeviceCommandKind::PageSelected;
   command.page = map_page(page);
   send_device_command(command);
-}
-
-void PhoneNavBridge::send_music_command(moto_music_command_t command) {
-  moto::ble::DeviceCommand output;
-  switch (command) {
-    case MOTO_MUSIC_PREVIOUS:
-      output.kind = moto::ble::DeviceCommandKind::MusicPrevious;
-      break;
-    case MOTO_MUSIC_TOGGLE_PLAYBACK:
-      output.kind = moto::ble::DeviceCommandKind::MusicTogglePlayback;
-      break;
-    case MOTO_MUSIC_NEXT:
-      output.kind = moto::ble::DeviceCommandKind::MusicNext;
-      break;
-    case MOTO_MUSIC_LIKE:
-      output.kind = moto::ble::DeviceCommandKind::MusicLike;
-      break;
-  }
-  output.page = moto::ble::DisplayPage::Music;
-  send_device_command(output);
 }
 
 void PhoneNavBridge::send_device_command(moto::ble::DeviceCommand command) {

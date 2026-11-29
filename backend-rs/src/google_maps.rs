@@ -1,7 +1,7 @@
 use crate::{
     geo::{
         cumulative_distances_m, decode_encoded_polyline, distance_u32_m, fnv1a_64_hex,
-        polyline_length_m,
+        point_to_segment_projection_m, polyline_length_m,
     },
     models::{Maneuver, PlaceItem, Point, RouteBundle, TrafficSegment},
 };
@@ -337,7 +337,7 @@ async fn compute_routes_with_mode(
     }
 
     let mut field_mask = String::from(
-        "routes.duration,routes.staticDuration,routes.distanceMeters,routes.polyline.geoJsonLinestring,routes.legs.distanceMeters,routes.legs.duration,routes.legs.staticDuration,routes.legs.steps.distanceMeters,routes.legs.steps.staticDuration,routes.legs.steps.navigationInstruction",
+        "routes.duration,routes.staticDuration,routes.distanceMeters,routes.polyline.geoJsonLinestring,routes.legs.distanceMeters,routes.legs.duration,routes.legs.staticDuration,routes.legs.steps.distanceMeters,routes.legs.steps.staticDuration,routes.legs.steps.startLocation,routes.legs.steps.navigationInstruction",
     );
     if cfg.traffic_on_polyline {
         body["extraComputations"] = json!(["TRAFFIC_ON_POLYLINE"]);
@@ -400,9 +400,12 @@ pub fn parse_routes_response(payload: &Value, id_prefix: &str) -> Result<Vec<Rou
         let static_duration_s = parse_google_duration_s(route.get("staticDuration"))
             .unwrap_or(total_duration_s);
 
+        let cum_polyline = cumulative_distances_m(&polyline);
         let mut maneuvers = Vec::new();
         let mut maneuver_id: u32 = 1;
         let mut route_offset_m = 0.0;
+        let mut prev_maneuver_offset_m = 0.0;
+        let mut min_seg_idx = 0usize;
 
         if let Some(legs) = route.get("legs").and_then(|v| v.as_array()) {
             for leg in legs {
@@ -434,10 +437,32 @@ pub fn parse_routes_response(payload: &Value, id_prefix: &str) -> Result<Vec<Rou
                             0
                         };
 
+                        // Google Routes API attaches `navigationInstruction` to the START
+                        // of each step (unlike AMap, which puts the turn at the end).
+                        // Project `startLocation` onto the polyline when available so
+                        // NavCore's distance-to-turn aligns directly with road geometry.
+                        let mut maneuver_offset_m = route_offset_m;
+                        if let Some(start_pt) = extract_step_start_point(step) {
+                            if let Some((seg_idx, projected_offset)) = project_point_forward(
+                                &start_pt,
+                                &polyline,
+                                &cum_polyline,
+                                min_seg_idx,
+                                route_offset_m,
+                            ) {
+                                min_seg_idx = seg_idx;
+                                maneuver_offset_m = projected_offset;
+                            }
+                        }
+                        maneuver_offset_m = maneuver_offset_m
+                            .max(prev_maneuver_offset_m)
+                            .min(total_distance_m);
+                        prev_maneuver_offset_m = maneuver_offset_m;
+
                         maneuvers.push(Maneuver {
                             id: maneuver_id,
                             maneuver_type: mapped,
-                            route_offset_m: (route_offset_m + step_dist).round(),
+                            route_offset_m: maneuver_offset_m.round(),
                             road_name,
                             instruction: instructions.chars().take(256).collect(),
                             roundabout_exit,
@@ -531,6 +556,57 @@ fn extract_google_polyline(route: &Value) -> Vec<Point> {
     }
 
     Vec::new()
+}
+
+fn extract_step_start_point(step: &Value) -> Option<Point> {
+    let lat_lng = step.get("startLocation")?.get("latLng")?;
+    let lat = lat_lng.get("latitude")?.as_f64()?;
+    let lon = lat_lng.get("longitude")?.as_f64()?;
+    let pt = Point::new(lon, lat);
+    pt.is_valid().then_some(pt)
+}
+
+fn project_point_forward(
+    target: &Point,
+    polyline: &[Point],
+    cum_polyline: &[f64],
+    min_seg_idx: usize,
+    expected_offset_m: f64,
+) -> Option<(usize, f64)> {
+    if polyline.len() < 2 || cum_polyline.len() != polyline.len() {
+        return None;
+    }
+    let window_m = (expected_offset_m * 0.15).max(180.0);
+    let mut best: Option<(usize, f64, f64)> = None;
+    for seg_idx in min_seg_idx..(polyline.len() - 1) {
+        let seg_start_m = cum_polyline[seg_idx];
+        let seg_end_m = cum_polyline[seg_idx + 1];
+        if seg_end_m + window_m < expected_offset_m {
+            continue;
+        }
+        if seg_start_m > expected_offset_m + window_m && best.is_some() {
+            break;
+        }
+        let (dist_m, frac) =
+            point_to_segment_projection_m(target, &polyline[seg_idx], &polyline[seg_idx + 1]);
+        if dist_m > 60.0 {
+            continue;
+        }
+        let along_m = seg_start_m + (seg_end_m - seg_start_m) * frac;
+        let is_better = match best {
+            None => true,
+            Some((_, best_dist, best_along)) => {
+                dist_m + 2.0 < best_dist
+                    || ((dist_m - best_dist).abs() <= 2.0
+                        && (along_m - expected_offset_m).abs()
+                            < (best_along - expected_offset_m).abs())
+            }
+        };
+        if is_better {
+            best = Some((seg_idx, dist_m, along_m));
+        }
+    }
+    best.map(|(seg_idx, _, along_m)| (seg_idx, along_m))
 }
 
 pub fn polyline_signature(polyline: &[Point]) -> String {

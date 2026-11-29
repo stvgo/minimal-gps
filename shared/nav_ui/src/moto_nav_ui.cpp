@@ -28,10 +28,13 @@ constexpr lv_color_t kBuildingLandmark = LV_COLOR_MAKE(0x38, 0x40, 0x44);
 constexpr lv_color_t kQuiet = LV_COLOR_MAKE(0x78, 0x7E, 0x7F);
 constexpr lv_color_t kSoft = LV_COLOR_MAKE(0xAE, 0xB2, 0xB0);
 constexpr lv_color_t kAmber = LV_COLOR_MAKE(0xE6, 0xC8, 0x4F);
+constexpr lv_color_t kBaringOrange = LV_COLOR_MAKE(0xFF, 0x91, 0x24);
 constexpr lv_color_t kRed = LV_COLOR_MAKE(0xFF, 0x4B, 0x43);
 constexpr lv_color_t kGreen = LV_COLOR_MAKE(0x69, 0xD4, 0x94);
+constexpr lv_color_t kDarkCard = LV_COLOR_MAKE(0x14, 0x17, 0x1B);
+constexpr lv_color_t kDarkRedCard = LV_COLOR_MAKE(0x2C, 0x12, 0x12);
+constexpr lv_color_t kDarkGreenCard = LV_COLOR_MAKE(0x12, 0x26, 0x1A);
 constexpr double kPi = 3.14159265358979323846;
-constexpr int kCompassTickCount = 24;
 constexpr int kSpeedTickCount = 18;
 constexpr int kDesignWidth = 360;
 constexpr std::uint32_t kPageDotsVisibleMs = 5'000;
@@ -42,6 +45,7 @@ constexpr std::uint32_t kRouteMotionFrameMs = 25;
 static_assert(LV_DEF_REFR_PERIOD == kRouteMotionFrameMs,
               "LVGL refresh and map motion must use the same cadence");
 constexpr std::uint32_t kConnectionSuccessHoldMs = 920;
+constexpr std::uint32_t kPowerConfirmTimeoutMs = 3'000;
 
 enum class LifecycleVisual : std::uint8_t {
     Hidden = 0,
@@ -127,11 +131,14 @@ struct Ui {
     moto_maneuver_t nav_maneuver_type = MOTO_MANEUVER_STRAIGHT;
     lv_obj_t *nav_limit = nullptr;
     lv_obj_t *nav_limit_value = nullptr;
+    lv_obj_t *nav_speed_value = nullptr;
+    lv_obj_t *nav_speed_unit = nullptr;
+    lv_obj_t *nav_trip_info = nullptr;
     lv_obj_t *nav_progress = nullptr;
 
     // A full-screen empty-state surface replaces the old tiny
     // WAITING FOR PHONE / WAITING FOR ROUTE caption. It is kept inside the
-    // navigation page so the speed and compass tools remain independently
+    // navigation page so the speed and system tools remain independently
     // usable while the phone is disconnected.
     lv_obj_t *nav_lifecycle = nullptr;
     lv_obj_t *nav_lifecycle_symbol = nullptr;
@@ -150,29 +157,11 @@ struct Ui {
 
     lv_obj_t *speed_arc = nullptr;
     lv_obj_t *speed_value = nullptr;
+    lv_obj_t *speed_trip_pill = nullptr;
+    lv_obj_t *speed_trip_label = nullptr;
     lv_obj_t *speed_ticks[kSpeedTickCount]{};
     lv_point_precise_t speed_tick_points[kSpeedTickCount][2]{};
 
-    lv_obj_t *compass_heading = nullptr;
-    lv_obj_t *compass_cardinal = nullptr;
-    lv_obj_t *compass_speed = nullptr;
-    lv_obj_t *compass_ticks[kCompassTickCount]{};
-    lv_point_precise_t compass_tick_points[kCompassTickCount][2]{};
-    lv_obj_t *compass_letters[4]{};
-
-    lv_obj_t *music_source = nullptr;
-    lv_obj_t *music_title = nullptr;
-    lv_obj_t *music_artist = nullptr;
-    lv_obj_t *music_disc = nullptr;
-    lv_obj_t *music_buttons[4]{};
-    lv_obj_t *music_button_labels[4]{};
-    moto_music_state_t music{};
-    char music_source_text[32]{};
-    char music_title_text[64]{};
-    char music_artist_text[48]{};
-
-    moto_music_command_callback_t music_callback = nullptr;
-    void *music_callback_context = nullptr;
     moto_page_change_callback_t page_callback = nullptr;
     void *page_callback_context = nullptr;
     moto_demo_change_callback_t demo_callback = nullptr;
@@ -180,20 +169,27 @@ struct Ui {
     moto_device_command_callback_t device_callback = nullptr;
     void *device_callback_context = nullptr;
 
+    lv_obj_t *device_bat_arc = nullptr;
     lv_obj_t *device_title = nullptr;
+    lv_obj_t *device_ble_pill = nullptr;
+    lv_obj_t *device_ble_dot = nullptr;
+    lv_obj_t *device_ble_val = nullptr;
     lv_obj_t *device_battery_val = nullptr;
     lv_obj_t *device_battery_sub = nullptr;
+    lv_obj_t *device_battery_volt = nullptr;
     lv_obj_t *device_bright_val = nullptr;
-    lv_obj_t *device_bright_btn = nullptr;
-    lv_obj_t *device_bright_btn_lbl = nullptr;
-    lv_obj_t *device_vol_val = nullptr;
-    lv_obj_t *device_vol_minus_btn = nullptr;
-    lv_obj_t *device_vol_plus_btn = nullptr;
-    lv_obj_t *device_ble_val = nullptr;
+    lv_obj_t *device_bright_bars[4]{};
+    lv_obj_t *device_bright_minus_btn = nullptr;
+    lv_obj_t *device_bright_plus_btn = nullptr;
+    lv_obj_t *device_demo_btn = nullptr;
+    lv_obj_t *device_demo_lbl = nullptr;
+    lv_obj_t *device_power_btn = nullptr;
+    lv_obj_t *device_power_lbl = nullptr;
+    lv_timer_t *device_power_confirm_timer = nullptr;
+    bool device_power_confirm_armed = false;
     lv_obj_t *device_diag_val = nullptr;
     moto_device_state_t device{};
 
-    bool music_page_enabled = true;
     bool demo_active = false;
     bool reduce_motion = false;
 } ui;
@@ -205,15 +201,14 @@ void reset_ui_state() {
     // `ui = {}` materializes the complete aggregate as a temporary.  The
     // offline map buffers make Ui about 15 KiB, so that temporary can consume
     // nearly the whole ESP-IDF main-task stack before LVGL is called.  Clear
-    // the retained instance in place and restore the two non-zero defaults.
-    std::memset(&ui, 0, sizeof(ui));
+    // the retained instance in place and restore the non-zero defaults.
+    std::memset(static_cast<void *>(&ui), 0, sizeof(ui));
     ui.page = MOTO_UI_PAGE_NAVIGATION;
     ui.page_dots_visible = true;
     ui.nav_maneuver_type = MOTO_MANEUVER_STRAIGHT;
     ui.phone_connection = MOTO_UI_PHONE_OFFLINE;
     ui.lifecycle_visual = LifecycleVisual::Hidden;
     ui.lifecycle_target = LifecycleVisual::Hidden;
-    ui.music_page_enabled = true;
     // Force the first geometry payload to bind every mutable LVGL line even
     // when its protocol revision happens to start at zero.
     ui.nav_route_generation = ~std::uint32_t{0};
@@ -240,13 +235,6 @@ lv_obj_t *make_label(lv_obj_t *parent, const lv_font_t *font,
     return label;
 }
 
-void copy_text(char *destination, std::size_t capacity, const char *source,
-               const char *fallback) {
-    if(capacity == 0) return;
-    const char *value = source != nullptr && source[0] != '\0' ? source : fallback;
-    std::snprintf(destination, capacity, "%s", value != nullptr ? value : "");
-}
-
 lv_color_t traffic_color(moto_traffic_t traffic) {
     switch(traffic) {
         case MOTO_TRAFFIC_CLEAR: return kIce;
@@ -257,12 +245,8 @@ lv_color_t traffic_color(moto_traffic_t traffic) {
     }
 }
 
-const char *cardinal_name(std::uint16_t heading) {
-    static const char *names[] = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
-    return names[((heading + 22U) / 45U) % 8U];
-}
-
 void update_device_view();
+void disarm_power_confirm();
 
 void draw_vehicle_marker(lv_event_t *event) {
     lv_obj_t *object = lv_event_get_target_obj(event);
@@ -298,9 +282,8 @@ void update_page_dots() {
         lv_obj_set_size(ui.page_dots[i], px(active ? 16 : 5), px(5));
         lv_obj_set_style_radius(ui.page_dots[i], px(3), 0);
         lv_obj_set_style_bg_color(ui.page_dots[i], active ? kWhite : kGraphite, 0);
-        lv_obj_set_x(ui.page_dots[i], px(138 + i * 19 - (active ? 5 : 0)));
-        const bool available = i != MOTO_UI_PAGE_MUSIC || ui.music_page_enabled;
-        if(ui.page_dots_visible && available) {
+        lv_obj_set_x(ui.page_dots[i], px(157 + i * 19 - (active ? 5 : 0)));
+        if(ui.page_dots_visible) {
             lv_obj_remove_flag(ui.page_dots[i], LV_OBJ_FLAG_HIDDEN);
         } else {
             lv_obj_add_flag(ui.page_dots[i], LV_OBJ_FLAG_HIDDEN);
@@ -341,10 +324,10 @@ void install_interaction_wake(lv_obj_t *object) {
 
 void show_page(moto_ui_page_t page, bool reveal_on_same_page = false) {
     if(page < MOTO_UI_PAGE_NAVIGATION || page >= MOTO_UI_PAGE_COUNT) return;
-    if(page == MOTO_UI_PAGE_MUSIC && !ui.music_page_enabled) {
-        page = MOTO_UI_PAGE_NAVIGATION;
-    }
     const bool changed = page != ui.page;
+    if(changed && ui.page == MOTO_UI_PAGE_DEVICE) {
+        disarm_power_confirm();
+    }
     ui.page = page;
     for(int i = 0; i < MOTO_UI_PAGE_COUNT; ++i) {
         if(i == static_cast<int>(page)) {
@@ -373,10 +356,6 @@ void gesture_event(lv_event_t *) {
         next = (next + MOTO_UI_PAGE_COUNT - 1) % MOTO_UI_PAGE_COUNT;
     } else {
         return;
-    }
-    if(!ui.music_page_enabled && next == MOTO_UI_PAGE_MUSIC) {
-        next = direction == LV_DIR_LEFT ? MOTO_UI_PAGE_DEVICE
-                                        : MOTO_UI_PAGE_COMPASS;
     }
     const auto requested = static_cast<moto_ui_page_t>(next);
     show_page(requested, true);
@@ -813,9 +792,13 @@ void update_route_geometry(const moto_ui_state_t *state) {
     if(snap) apply_route_geometry_frame();
 }
 
+constexpr int mpx(int value) {
+    return px((value * 85 + 50) / 100);
+}
+
 lv_point_precise_t arrow_base(const lv_point_precise_t& previous,
                               const lv_point_precise_t& tip,
-                              double head_length = px(24.0)) {
+                              double head_length = px(20.0)) {
     const double dx = static_cast<double>(tip.x - previous.x);
     const double dy = static_cast<double>(tip.y - previous.y);
     const double length = std::max(1.0, std::hypot(dx, dy));
@@ -836,7 +819,7 @@ void draw_arrowhead(lv_layer_t *layer, const lv_area_t& area,
     const double ux = dx / length;
     const double uy = dy / length;
     const auto base = arrow_base(previous, tip);
-    const double wing = px(18.0);
+    const double wing = px(15.0);
 
     lv_draw_triangle_dsc_t triangle;
     lv_draw_triangle_dsc_init(&triangle);
@@ -867,71 +850,71 @@ void draw_maneuver_icon(lv_event_t *event) {
     int count = 0;
     switch(ui.nav_maneuver_type) {
         case MOTO_MANEUVER_RIGHT:
-            points[0] = {px(34), px(102)};
-            points[1] = {px(34), px(63)};
-            points[2] = {px(55), px(42)};
-            points[3] = {px(105), px(42)};
+            points[0] = {mpx(34), mpx(102)};
+            points[1] = {mpx(34), mpx(63)};
+            points[2] = {mpx(55), mpx(42)};
+            points[3] = {mpx(105), mpx(42)};
             count = 4;
             break;
         case MOTO_MANEUVER_LEFT:
-            points[0] = {px(82), px(102)};
-            points[1] = {px(82), px(63)};
-            points[2] = {px(61), px(42)};
-            points[3] = {px(11), px(42)};
+            points[0] = {mpx(82), mpx(102)};
+            points[1] = {mpx(82), mpx(63)};
+            points[2] = {mpx(61), mpx(42)};
+            points[3] = {mpx(11), mpx(42)};
             count = 4;
             break;
         case MOTO_MANEUVER_SLIGHT_RIGHT:
-            points[0] = {px(36), px(102)};
-            points[1] = {px(36), px(72)};
-            points[2] = {px(96), px(12)};
+            points[0] = {mpx(36), mpx(102)};
+            points[1] = {mpx(36), mpx(72)};
+            points[2] = {mpx(96), mpx(12)};
             count = 3;
             break;
         case MOTO_MANEUVER_SLIGHT_LEFT:
-            points[0] = {px(80), px(102)};
-            points[1] = {px(80), px(72)};
-            points[2] = {px(20), px(12)};
+            points[0] = {mpx(80), mpx(102)};
+            points[1] = {mpx(80), mpx(72)};
+            points[2] = {mpx(20), mpx(12)};
             count = 3;
             break;
         case MOTO_MANEUVER_UTURN:
-            points[0] = {px(88), px(102)};
-            points[1] = {px(88), px(50)};
-            points[2] = {px(82), px(33)};
-            points[3] = {px(69), px(23)};
-            points[4] = {px(51), px(20)};
-            points[5] = {px(34), px(27)};
-            points[6] = {px(25), px(43)};
-            points[7] = {px(25), px(84)};
+            points[0] = {mpx(88), mpx(102)};
+            points[1] = {mpx(88), mpx(50)};
+            points[2] = {mpx(82), mpx(33)};
+            points[3] = {mpx(69), mpx(23)};
+            points[4] = {mpx(51), mpx(20)};
+            points[5] = {mpx(34), mpx(27)};
+            points[6] = {mpx(25), mpx(43)};
+            points[7] = {mpx(25), mpx(84)};
             count = 8;
             break;
         case MOTO_MANEUVER_ROUNDABOUT: {
             lv_draw_line_dsc_t stem;
             lv_draw_line_dsc_init(&stem);
             stem.color = kWhite;
-            stem.width = px(11);
+            stem.width = mpx(11);
             stem.round_start = 1;
             stem.round_end = 1;
-            stem.p1 = {static_cast<lv_value_precise_t>(area.x1 + px(58)),
-                       static_cast<lv_value_precise_t>(area.y1 + px(101))};
-            stem.p2 = {static_cast<lv_value_precise_t>(area.x1 + px(58)),
-                       static_cast<lv_value_precise_t>(area.y1 + px(79))};
+            stem.p1 = {static_cast<lv_value_precise_t>(area.x1 + mpx(58)),
+                       static_cast<lv_value_precise_t>(area.y1 + mpx(101))};
+            stem.p2 = {static_cast<lv_value_precise_t>(area.x1 + mpx(58)),
+                       static_cast<lv_value_precise_t>(area.y1 + mpx(79))};
             lv_draw_line(layer, &stem);
 
             lv_draw_arc_dsc_t circle;
             lv_draw_arc_dsc_init(&circle);
             circle.color = kWhite;
-            circle.width = px(11);
+            circle.width = mpx(11);
             circle.rounded = 1;
             circle.center = {
-                static_cast<int32_t>(area.x1 + px(58)),
-                static_cast<int32_t>(area.y1 + px(53)),
+                static_cast<int32_t>(area.x1 + mpx(58)),
+                static_cast<int32_t>(area.y1 + mpx(53)),
             };
-            circle.radius = px(27);
+            circle.radius = mpx(27);
             circle.start_angle = 86;
             circle.end_angle = 326;
             lv_draw_arc(layer, &circle);
 
-            const lv_point_precise_t previous = {px(69), px(24)};
-            const lv_point_precise_t tip = {px(86), px(36)};
+            const lv_point_precise_t previous = {mpx(69), mpx(24)};
+            const lv_point_precise_t tip = {mpx(86), mpx(36)};
             draw_arrowhead(layer, area, previous, tip);
             return;
         }
@@ -939,13 +922,13 @@ void draw_maneuver_icon(lv_event_t *event) {
             lv_draw_line_dsc_t pole;
             lv_draw_line_dsc_init(&pole);
             pole.color = kGreen;
-            pole.width = px(13);
+            pole.width = mpx(13);
             pole.round_start = 1;
             pole.round_end = 1;
-            pole.p1 = {static_cast<lv_value_precise_t>(area.x1 + px(38)),
-                       static_cast<lv_value_precise_t>(area.y1 + px(106))};
-            pole.p2 = {static_cast<lv_value_precise_t>(area.x1 + px(38)),
-                       static_cast<lv_value_precise_t>(area.y1 + px(12))};
+            pole.p1 = {static_cast<lv_value_precise_t>(area.x1 + mpx(38)),
+                       static_cast<lv_value_precise_t>(area.y1 + mpx(106))};
+            pole.p2 = {static_cast<lv_value_precise_t>(area.x1 + mpx(38)),
+                       static_cast<lv_value_precise_t>(area.y1 + mpx(12))};
             lv_draw_line(layer, &pole);
 
             lv_draw_triangle_dsc_t flag;
@@ -953,24 +936,24 @@ void draw_maneuver_icon(lv_event_t *event) {
             flag.color = kGreen;
             flag.opa = LV_OPA_COVER;
             flag.p[0] = {
-                static_cast<lv_value_precise_t>(area.x1 + px(44)),
-                static_cast<lv_value_precise_t>(area.y1 + px(16)),
+                static_cast<lv_value_precise_t>(area.x1 + mpx(44)),
+                static_cast<lv_value_precise_t>(area.y1 + mpx(16)),
             };
             flag.p[1] = {
-                static_cast<lv_value_precise_t>(area.x1 + px(112)),
-                static_cast<lv_value_precise_t>(area.y1 + px(40)),
+                static_cast<lv_value_precise_t>(area.x1 + mpx(112)),
+                static_cast<lv_value_precise_t>(area.y1 + mpx(40)),
             };
             flag.p[2] = {
-                static_cast<lv_value_precise_t>(area.x1 + px(44)),
-                static_cast<lv_value_precise_t>(area.y1 + px(64)),
+                static_cast<lv_value_precise_t>(area.x1 + mpx(44)),
+                static_cast<lv_value_precise_t>(area.y1 + mpx(64)),
             };
             lv_draw_triangle(layer, &flag);
             return;
         }
         case MOTO_MANEUVER_STRAIGHT:
         default:
-            points[0] = {px(58), px(103)};
-            points[1] = {px(58), px(10)};
+            points[0] = {mpx(58), mpx(103)};
+            points[1] = {mpx(58), mpx(10)};
             count = 2;
             break;
     }
@@ -988,7 +971,7 @@ void draw_maneuver_icon(lv_event_t *event) {
     lv_draw_line_dsc_t line;
     lv_draw_line_dsc_init(&line);
     line.color = kWhite;
-    line.width = px(12);
+    line.width = mpx(12);
     line.round_start = 1;
     line.round_end = 1;
     line.points = absolute;
@@ -1194,33 +1177,33 @@ void set_layer_opacity(void *object, int32_t opacity) {
 
 void apply_lifecycle_content(LifecycleVisual visual) {
     ui.lifecycle_visual = visual;
-    const char *kicker = "MOTO GPS / PHONE LINK";
+    const char *kicker = "MOTO GPS / ENLACE";
     const char *title = "";
     const char *subtitle = "";
     lv_color_t title_color = kWhite;
     switch(visual) {
         case LifecycleVisual::PhoneOffline:
-            title = "CONNECT PHONE";
-            subtitle = "Open mobile app";
+            title = "CONECTAR APP";
+            subtitle = "Abre la app en el telefono";
             break;
         case LifecycleVisual::PhoneConnecting:
-            title = "CONNECTING";
-            subtitle = "Connecting to phone...";
+            title = "CONECTANDO";
+            subtitle = "Estableciendo conexion...";
             break;
         case LifecycleVisual::Connected:
-            title = "CONNECTED";
-            subtitle = "Connected successfully";
+            title = "CONECTADO";
+            subtitle = "Conexion lista";
             title_color = kGreen;
             break;
         case LifecycleVisual::Ready:
-            kicker = "MOTO GPS / READY";
-            title = "READY TO RIDE";
-            subtitle = "Choose destination on phone";
+            kicker = "MOTO GPS / LISTO";
+            title = "LISTO PARA RODAR";
+            subtitle = "Elige destino en el telefono";
             break;
         case LifecycleVisual::Planning:
-            kicker = "MOTO GPS / ROUTE";
-            title = "BUILDING ROUTE";
-            subtitle = "Calculating route...";
+            kicker = "MOTO GPS / RUTA";
+            title = "CREANDO RUTA";
+            subtitle = "Calculando recorrido...";
             break;
         case LifecycleVisual::Hidden:
             break;
@@ -1362,15 +1345,44 @@ void set_navigation_guidance_visible(bool visible) {
             lv_obj_add_flag(object, LV_OBJ_FLAG_HIDDEN);
         }
     }
-    if(!visible) lv_obj_add_flag(ui.nav_limit, LV_OBJ_FLAG_HIDDEN);
+    if(!visible) {
+        lv_obj_add_flag(ui.nav_limit, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(ui.nav_speed_value, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(ui.nav_speed_unit, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(ui.nav_trip_info, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+void format_distance_text(std::uint32_t meters, char *out, std::size_t cap) {
+    if(meters >= 100'000U) {
+        std::snprintf(out, cap, "%u km", static_cast<unsigned>(meters / 1'000U));
+    } else if(meters >= 1'000U) {
+        std::snprintf(out, cap, "%.1f km", meters / 1'000.0);
+    } else {
+        std::snprintf(out, cap, "%u m", static_cast<unsigned>(meters));
+    }
+}
+
+void format_duration_text(std::uint32_t seconds, char *out, std::size_t cap) {
+    if(seconds >= 3'600U) {
+        const unsigned hours = static_cast<unsigned>(seconds / 3'600U);
+        const unsigned mins = static_cast<unsigned>((seconds % 3'600U) / 60U);
+        std::snprintf(out, cap, "%uh %02um", hours, mins);
+    } else {
+        const unsigned mins = std::max(1U, static_cast<unsigned>((seconds + 30U) / 60U));
+        std::snprintf(out, cap, "%u min", mins);
+    }
 }
 
 void update_nav_status(const moto_ui_state_t *state) {
     const char *text = "";
     lv_color_t color = kQuiet;
     if(ui.demo_active) {
-        lv_label_set_text(ui.nav_status, "DEMO RIDE");
-        lv_obj_set_style_text_color(ui.nav_status, kWhite, 0);
+        lv_obj_set_style_text_font(ui.nav_status, &lv_font_montserrat_16, 0);
+        lv_obj_set_width(ui.nav_status, px(220));
+        lv_obj_align(ui.nav_status, LV_ALIGN_TOP_MID, 0, px(16));
+        lv_label_set_text(ui.nav_status, "MODO DEMO");
+        lv_obj_set_style_text_color(ui.nav_status, kSoft, 0);
         return;
     }
     if(state->mode != MOTO_UI_ARRIVED && state->route_point_count < 2) {
@@ -1391,12 +1403,12 @@ void update_nav_status(const moto_ui_state_t *state) {
     lv_obj_set_width(ui.nav_status, px(220));
     lv_obj_align(ui.nav_status, LV_ALIGN_TOP_MID, 0, px(16));
     switch(state->mode) {
-        case MOTO_UI_ACQUIRING_FIX: text = "ACQUIRING GPS"; color = kAmber; break;
-        case MOTO_UI_REROUTING: text = "REROUTING"; color = kAmber; break;
-        case MOTO_UI_OFFLINE: text = "ROUTE CACHED"; color = kQuiet; break;
+        case MOTO_UI_ACQUIRING_FIX: text = "BUSCANDO GPS"; color = kAmber; break;
+        case MOTO_UI_REROUTING: text = "RECALCULANDO"; color = kRed; break;
+        case MOTO_UI_OFFLINE: text = "RUTA CACHE"; color = kQuiet; break;
         case MOTO_UI_ARRIVED: text = "LLEGASTE!"; color = kGreen; break;
         case MOTO_UI_NAVIGATING:
-            if(state->online == 0) text = "NO HOTSPOT";
+            if(state->online == 0) text = "SIN RED";
             break;
     }
     lv_label_set_text(ui.nav_status, text);
@@ -1424,9 +1436,13 @@ void update_navigation(const moto_ui_state_t *state) {
 
     char value[16];
     const char *unit = "m";
-    if(state->distance_to_maneuver_m >= 1000) {
+    if(state->distance_to_maneuver_m >= 10'000U) {
+        std::snprintf(value, sizeof(value), "%u",
+                      static_cast<unsigned>(state->distance_to_maneuver_m / 1'000U));
+        unit = "km";
+    } else if(state->distance_to_maneuver_m >= 1'000U) {
         std::snprintf(value, sizeof(value), "%.1f",
-                      state->distance_to_maneuver_m / 1000.0);
+                      state->distance_to_maneuver_m / 1'000.0);
         unit = "km";
     } else {
         std::snprintf(value, sizeof(value), "%u",
@@ -1440,23 +1456,56 @@ void update_navigation(const moto_ui_state_t *state) {
     lv_label_set_text(ui.nav_unit, unit);
     // This number is never the total trip distance. Its physical attachment to
     // the maneuver glyph makes that meaning clear without an explanatory label.
-    lv_obj_align(ui.nav_distance, LV_ALIGN_TOP_LEFT, px(151), px(244));
+    lv_obj_align(ui.nav_distance, LV_ALIGN_TOP_LEFT, px(142), px(234));
     lv_obj_align_to(ui.nav_unit, ui.nav_distance, LV_ALIGN_OUT_RIGHT_BOTTOM,
-                    px(6), px(-7));
+                    px(5), px(-7));
 
     lv_arc_set_value(ui.nav_progress,
                      std::min<int>(100, state->route_progress_percent));
     lv_obj_set_style_arc_color(ui.nav_progress, traffic_color(state->traffic),
                                LV_PART_INDICATOR);
 
-    if(state->speed_limit_kph > 0) {
+    if(state->mode == MOTO_UI_ARRIVED) {
+        lv_obj_add_flag(ui.nav_limit, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(ui.nav_speed_value, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(ui.nav_speed_unit, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(ui.nav_trip_info, LV_OBJ_FLAG_HIDDEN);
+    } else if(state->speed_limit_kph > 0) {
         char limit[8];
         std::snprintf(limit, sizeof(limit), "%u",
                       static_cast<unsigned>(state->speed_limit_kph));
         lv_label_set_text(ui.nav_limit_value, limit);
         lv_obj_remove_flag(ui.nav_limit, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(ui.nav_speed_value, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(ui.nav_speed_unit, LV_OBJ_FLAG_HIDDEN);
     } else {
         lv_obj_add_flag(ui.nav_limit, LV_OBJ_FLAG_HIDDEN);
+        char speed_str[12];
+        std::snprintf(speed_str, sizeof(speed_str), "%u",
+                      static_cast<unsigned>(state->speed_kph));
+        lv_label_set_text(ui.nav_speed_value, speed_str);
+        lv_obj_align(ui.nav_speed_value, LV_ALIGN_TOP_MID, px(102), px(234));
+        lv_obj_align(ui.nav_speed_unit, LV_ALIGN_TOP_MID, px(102), px(266));
+        lv_obj_remove_flag(ui.nav_speed_value, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(ui.nav_speed_unit, LV_OBJ_FLAG_HIDDEN);
+    }
+
+    if(state->mode != MOTO_UI_ARRIVED &&
+       (state->remaining_distance_m > 0 || state->remaining_time_s > 0)) {
+        char dist_buf[20];
+        char eta_buf[20];
+        char trip_buf[48];
+        format_distance_text(state->remaining_distance_m, dist_buf, sizeof(dist_buf));
+        if(state->remaining_time_s > 0) {
+            format_duration_text(state->remaining_time_s, eta_buf, sizeof(eta_buf));
+            std::snprintf(trip_buf, sizeof(trip_buf), "%s  |  %s", dist_buf, eta_buf);
+        } else {
+            std::snprintf(trip_buf, sizeof(trip_buf), "%s", dist_buf);
+        }
+        lv_label_set_text(ui.nav_trip_info, trip_buf);
+        lv_obj_remove_flag(ui.nav_trip_info, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(ui.nav_trip_info, LV_OBJ_FLAG_HIDDEN);
     }
 }
 
@@ -1465,79 +1514,47 @@ void update_speedometer(const moto_ui_state_t *state) {
     std::snprintf(value, sizeof(value), "%u",
                   static_cast<unsigned>(state->speed_kph));
     lv_label_set_text(ui.speed_value, value);
-    lv_obj_align(ui.speed_value, LV_ALIGN_CENTER, 0, px(-10));
+    lv_obj_align(ui.speed_value, LV_ALIGN_CENTER, 0, px(-8));
+
+    const bool over_limit = state->speed_limit_kph > 0 &&
+                            state->speed_kph > state->speed_limit_kph;
+    const lv_color_t active_color =
+        (over_limit || state->speed_kph >= 120U)
+            ? kRed
+            : (state->speed_kph >= 90U ? kAmber : kIce);
+    lv_obj_set_style_arc_color(ui.speed_arc, active_color, LV_PART_INDICATOR);
     lv_arc_set_value(ui.speed_arc, std::min<int>(160, state->speed_kph));
     for(int i = 0; i < kSpeedTickCount; ++i) {
         const bool active = state->speed_kph >= static_cast<unsigned>(i * 10);
-        lv_obj_set_style_line_color(ui.speed_ticks[i], active ? kWhite : kGraphite, 0);
-    }
-}
-
-void update_compass(const moto_ui_state_t *state) {
-    char heading[12];
-    std::snprintf(heading, sizeof(heading), "%03u°",
-                  static_cast<unsigned>(state->heading_deg));
-    lv_label_set_text(ui.compass_heading, heading);
-    lv_label_set_text(ui.compass_cardinal, cardinal_name(state->heading_deg));
-    char speed[20];
-    std::snprintf(speed, sizeof(speed), "%u km/h",
-                  static_cast<unsigned>(state->speed_kph));
-    lv_label_set_text(ui.compass_speed, speed);
-
-    const double heading_rad = state->heading_deg * kPi / 180.0;
-    for(int i = 0; i < kCompassTickCount; ++i) {
-        const double angle = i * 15.0 * kPi / 180.0 - heading_rad;
-        const double inner = px(i % 3 == 0 ? 138.0 : 145.0);
-        ui.compass_tick_points[i][0] = {
-            static_cast<lv_value_precise_t>(px(180.0) + std::sin(angle) * px(154.0)),
-            static_cast<lv_value_precise_t>(px(180.0) - std::cos(angle) * px(154.0)),
-        };
-        ui.compass_tick_points[i][1] = {
-            static_cast<lv_value_precise_t>(px(180.0) + std::sin(angle) * inner),
-            static_cast<lv_value_precise_t>(px(180.0) - std::cos(angle) * inner),
-        };
-        lv_line_set_points_mutable(ui.compass_ticks[i],
-                                   ui.compass_tick_points[i], 2);
-        lv_obj_set_style_line_color(ui.compass_ticks[i], i == 0 ? kAmber : kQuiet, 0);
+        lv_obj_set_style_line_color(ui.speed_ticks[i],
+                                    active ? active_color : kGraphite, 0);
     }
 
-    static const double bearings[4] = {0.0, 90.0, 180.0, 270.0};
-    static const char *letters[4] = {"N", "E", "S", "W"};
-    for(int i = 0; i < 4; ++i) {
-        const double angle = bearings[i] * kPi / 180.0 - heading_rad;
-        const int x = static_cast<int>(px(180.0) + std::sin(angle) * px(112.0));
-        const int y = static_cast<int>(px(180.0) - std::cos(angle) * px(112.0));
-        lv_label_set_text(ui.compass_letters[i], letters[i]);
-        lv_obj_set_pos(ui.compass_letters[i], x - px(14), y - px(10));
-        lv_obj_set_style_text_color(ui.compass_letters[i], i == 0 ? kAmber : kQuiet, 0);
-    }
-}
-
-void update_music_view() {
-    lv_label_set_text(ui.music_source, ui.music.connected ? ui.music_source_text : "PHONE NOT CONNECTED");
-    lv_label_set_text(ui.music_title, ui.music_title_text);
-    lv_label_set_text(ui.music_artist, ui.music_artist_text);
-    lv_label_set_text(ui.music_button_labels[1], ui.music.playing ? "II" : ">");
-    lv_label_set_text(ui.music_button_labels[3], ui.music.liked ? "SENT" : "LIKE");
-    if(ui.music.like_available) {
-        lv_obj_remove_flag(ui.music_buttons[3], LV_OBJ_FLAG_HIDDEN);
+    char pill[36];
+    lv_color_t pill_color = kSoft;
+    if(ui.demo_active) {
+        std::snprintf(pill, sizeof(pill), "MODO DEMO");
+        pill_color = kIce;
+    } else if(state->mode == MOTO_UI_ARRIVED) {
+        std::snprintf(pill, sizeof(pill), "LLEGASTE!");
+        pill_color = kGreen;
+    } else if(state->mode == MOTO_UI_REROUTING) {
+        std::snprintf(pill, sizeof(pill), "RECALCULANDO");
+        pill_color = kRed;
+    } else if(state->route_point_count >= 2 && state->remaining_distance_m > 0) {
+        char dist_buf[16];
+        format_distance_text(state->remaining_distance_m, dist_buf, sizeof(dist_buf));
+        std::snprintf(pill, sizeof(pill), "EN RUTA  %s", dist_buf);
+        pill_color = kGreen;
+    } else if(ui.phone_connection == MOTO_UI_PHONE_ONLINE) {
+        std::snprintf(pill, sizeof(pill), "SIN RUTA");
+        pill_color = kQuiet;
     } else {
-        lv_obj_add_flag(ui.music_buttons[3], LV_OBJ_FLAG_HIDDEN);
+        std::snprintf(pill, sizeof(pill), "SIN CONEXION");
+        pill_color = kQuiet;
     }
-    lv_obj_set_style_border_color(ui.music_disc,
-                                  ui.music.playing ? kIce : kGraphite, 0);
-}
-
-void music_button_event(lv_event_t *event) {
-    const auto command = static_cast<moto_music_command_t>(
-        reinterpret_cast<std::intptr_t>(lv_event_get_user_data(event)));
-    if(command == MOTO_MUSIC_TOGGLE_PLAYBACK) {
-        ui.music.playing = ui.music.playing == 0;
-    } else if(command == MOTO_MUSIC_LIKE && ui.music.like_available) {
-        ui.music.liked = 1;
-    }
-    update_music_view();
-    if(ui.music_callback != nullptr) ui.music_callback(command, ui.music_callback_context);
+    lv_label_set_text(ui.speed_trip_label, pill);
+    lv_obj_set_style_text_color(ui.speed_trip_label, pill_color, 0);
 }
 
 void create_page_dots() {
@@ -1545,7 +1562,7 @@ void create_page_dots() {
         ui.page_dots[i] = lv_obj_create(ui.screen);
         lv_obj_remove_style_all(ui.page_dots[i]);
         lv_obj_set_size(ui.page_dots[i], px(5), px(5));
-        lv_obj_set_y(ui.page_dots[i], px(337));
+        lv_obj_set_y(ui.page_dots[i], px(342));
         lv_obj_set_style_bg_opa(ui.page_dots[i], LV_OPA_COVER, 0);
         lv_obj_set_style_radius(ui.page_dots[i], px(3), 0);
         lv_obj_clear_flag(ui.page_dots[i], LV_OBJ_FLAG_CLICKABLE);
@@ -1628,8 +1645,9 @@ void create_navigation_page() {
     // streets; this standard symbol must be understood in one glance.
     ui.nav_maneuver = lv_obj_create(page);
     lv_obj_remove_style_all(ui.nav_maneuver);
-    lv_obj_set_size(ui.nav_maneuver, px(116), px(108));
-    lv_obj_set_pos(ui.nav_maneuver, px(29), px(220));
+    ui.nav_maneuver_type = MOTO_MANEUVER_STRAIGHT;
+    lv_obj_set_size(ui.nav_maneuver, px(99), px(92));
+    lv_obj_set_pos(ui.nav_maneuver, px(44), px(218));
     lv_obj_clear_flag(ui.nav_maneuver, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(ui.nav_maneuver, draw_maneuver_icon,
                         LV_EVENT_DRAW_MAIN_END, nullptr);
@@ -1638,11 +1656,8 @@ void create_navigation_page() {
     ui.nav_unit = make_label(page, &lv_font_montserrat_20, kQuiet, "m");
 
     ui.nav_limit = lv_obj_create(page);
-    lv_obj_set_size(ui.nav_limit, px(61), px(61));
-    // Keep the optional demo/SDK-provided value inside the circular safe area.
-    // Real AMap Web-Service snapshots use zero and remain hidden because that
-    // API does not return a road speed limit.
-    lv_obj_set_pos(ui.nav_limit, px(248), px(238));
+    lv_obj_set_size(ui.nav_limit, px(58), px(58));
+    lv_obj_set_pos(ui.nav_limit, px(252), px(234));
     lv_obj_set_style_radius(ui.nav_limit, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_bg_color(ui.nav_limit, kWhite, 0);
     lv_obj_set_style_bg_opa(ui.nav_limit, LV_OPA_COVER, 0);
@@ -1653,8 +1668,23 @@ void create_navigation_page() {
     ui.nav_limit_value = make_label(ui.nav_limit, &lv_font_montserrat_28, kBlack, "70");
     lv_obj_center(ui.nav_limit_value);
 
+    ui.nav_speed_value = make_label(page, &lv_font_montserrat_28, kIce, "0");
+    lv_obj_set_width(ui.nav_speed_value, px(76));
+    lv_obj_set_style_text_align(ui.nav_speed_value, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(ui.nav_speed_value, LV_ALIGN_TOP_MID, px(102), px(234));
+
+    ui.nav_speed_unit = make_label(page, &lv_font_montserrat_16, kQuiet, "km/h");
+    lv_obj_set_width(ui.nav_speed_unit, px(76));
+    lv_obj_set_style_text_align(ui.nav_speed_unit, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(ui.nav_speed_unit, LV_ALIGN_TOP_MID, px(102), px(266));
+
+    ui.nav_trip_info = make_label(page, &lv_font_montserrat_16, kSoft, "");
+    lv_obj_set_width(ui.nav_trip_info, px(200));
+    lv_obj_set_style_text_align(ui.nav_trip_info, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(ui.nav_trip_info, LV_ALIGN_TOP_MID, 0, px(295));
+
     ui.nav_progress = lv_arc_create(page);
-    lv_obj_set_size(ui.nav_progress, px(316), px(316));
+    lv_obj_set_size(ui.nav_progress, px(308), px(308));
     lv_obj_center(ui.nav_progress);
     lv_arc_set_rotation(ui.nav_progress, 48);
     lv_arc_set_bg_angles(ui.nav_progress, 0, 84);
@@ -1679,7 +1709,7 @@ void create_navigation_page() {
 
     ui.nav_lifecycle_kicker = make_label(
         ui.nav_lifecycle, &lv_font_montserrat_16, kQuiet,
-        "MOTO GPS / PHONE LINK");
+        "MOTO GPS / ENLACE");
     lv_obj_set_style_text_letter_space(ui.nav_lifecycle_kicker, px(2), 0);
     lv_obj_align(ui.nav_lifecycle_kicker, LV_ALIGN_TOP_MID, 0, px(39));
 
@@ -1692,7 +1722,7 @@ void create_navigation_page() {
                         LV_EVENT_DRAW_MAIN_END, nullptr);
 
     ui.nav_lifecycle_title = make_label(
-        ui.nav_lifecycle, &lv_font_montserrat_28, kWhite, "CONNECT PHONE");
+        ui.nav_lifecycle, &lv_font_montserrat_28, kWhite, "CONECTAR APP");
     lv_obj_set_width(ui.nav_lifecycle_title, px(310));
     lv_obj_set_style_text_align(ui.nav_lifecycle_title,
                                 LV_TEXT_ALIGN_CENTER, 0);
@@ -1700,7 +1730,8 @@ void create_navigation_page() {
     lv_obj_align(ui.nav_lifecycle_title, LV_ALIGN_TOP_MID, 0, px(231));
 
     ui.nav_lifecycle_subtitle = make_label(
-        ui.nav_lifecycle, &lv_font_montserrat_16, kSoft, "Open mobile app");
+        ui.nav_lifecycle, &lv_font_montserrat_16, kSoft,
+        "Abre la app en el telefono");
     lv_obj_set_width(ui.nav_lifecycle_subtitle, px(280));
     lv_obj_set_style_text_align(ui.nav_lifecycle_subtitle,
                                 LV_TEXT_ALIGN_CENTER, 0);
@@ -1717,9 +1748,6 @@ void create_navigation_page() {
 
 void create_speed_page() {
     lv_obj_t *page = ui.pages[MOTO_UI_PAGE_SPEED];
-    lv_obj_t *title = make_label(page, &lv_font_montserrat_16, kQuiet, "SPEED");
-    lv_obj_set_style_text_letter_space(title, px(4), 0);
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, px(48));
 
     ui.speed_arc = lv_arc_create(page);
     lv_obj_set_size(ui.speed_arc, px(312), px(312));
@@ -1752,140 +1780,86 @@ void create_speed_page() {
         lv_obj_set_style_line_width(ui.speed_ticks[i], px(i % 2 == 0 ? 3 : 2), 0);
         lv_obj_set_style_line_color(ui.speed_ticks[i], kGraphite, 0);
     }
-    ui.speed_value = make_label(page, &lv_font_montserrat_48, kWhite, "72");
-    lv_obj_align(ui.speed_value, LV_ALIGN_CENTER, 0, px(-10));
+
+    lv_obj_t *title = make_label(page, &lv_font_montserrat_16, kQuiet, "VELOCIDAD");
+    lv_obj_set_style_text_letter_space(title, px(3), 0);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, px(84));
+
+    ui.speed_value = make_label(page, &lv_font_montserrat_48, kWhite, "0");
+    lv_obj_align(ui.speed_value, LV_ALIGN_CENTER, 0, px(-8));
+
     lv_obj_t *unit = make_label(page, &lv_font_montserrat_20, kQuiet, "km/h");
     lv_obj_set_style_text_letter_space(unit, px(2), 0);
-    lv_obj_align(unit, LV_ALIGN_CENTER, 0, px(45));
-    lv_obj_t *caption = make_label(page, &lv_font_montserrat_16, kQuiet, "LIVE SPEED");
-    lv_obj_set_style_text_letter_space(caption, px(2), 0);
-    lv_obj_align(caption, LV_ALIGN_BOTTOM_MID, 0, px(-49));
+    lv_obj_align(unit, LV_ALIGN_CENTER, 0, px(38));
+
+    ui.speed_trip_pill = lv_obj_create(page);
+    lv_obj_set_size(ui.speed_trip_pill, px(174), px(28));
+    lv_obj_align(ui.speed_trip_pill, LV_ALIGN_CENTER, 0, px(86));
+    lv_obj_set_style_radius(ui.speed_trip_pill, px(14), 0);
+    lv_obj_set_style_bg_color(ui.speed_trip_pill, kDarkCard, 0);
+    lv_obj_set_style_bg_opa(ui.speed_trip_pill, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(ui.speed_trip_pill, kGraphite, 0);
+    lv_obj_set_style_border_width(ui.speed_trip_pill, px(1), 0);
+    lv_obj_set_style_pad_all(ui.speed_trip_pill, 0, 0);
+    lv_obj_clear_flag(ui.speed_trip_pill, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(ui.speed_trip_pill, LV_OBJ_FLAG_SCROLLABLE);
+
+    ui.speed_trip_label = make_label(ui.speed_trip_pill, &lv_font_montserrat_16,
+                                     kQuiet, "SIN CONEXION");
+    lv_obj_center(ui.speed_trip_label);
 }
 
-void create_compass_page() {
-    lv_obj_t *page = ui.pages[MOTO_UI_PAGE_COMPASS];
-    for(int i = 0; i < kCompassTickCount; ++i) {
-        ui.compass_ticks[i] = lv_line_create(page);
-        lv_obj_set_size(ui.compass_ticks[i], MOTO_UI_CANVAS_WIDTH,
-                        MOTO_UI_CANVAS_HEIGHT);
-        lv_obj_set_style_line_width(ui.compass_ticks[i], px(i % 3 == 0 ? 3 : 2), 0);
-        lv_obj_set_style_line_color(ui.compass_ticks[i], kQuiet, 0);
+void disarm_power_confirm() {
+    ui.device_power_confirm_armed = false;
+    if(ui.device_power_confirm_timer != nullptr) {
+        lv_timer_pause(ui.device_power_confirm_timer);
     }
-    for(int i = 0; i < 4; ++i) {
-        ui.compass_letters[i] = make_label(page, &lv_font_montserrat_16, kQuiet, "N");
-        lv_obj_set_size(ui.compass_letters[i], px(28), px(22));
-        lv_obj_set_style_text_align(ui.compass_letters[i], LV_TEXT_ALIGN_CENTER, 0);
+    if(ui.device_power_btn != nullptr && ui.device_power_lbl != nullptr) {
+        lv_obj_set_style_bg_color(ui.device_power_btn, kDarkRedCard, 0);
+        lv_obj_set_style_bg_color(ui.device_power_btn, kDarkRedCard, LV_STATE_PRESSED);
+        lv_label_set_text(ui.device_power_lbl, "APAGAR");
+        lv_obj_set_style_text_color(ui.device_power_lbl, kRed, 0);
     }
-    lv_obj_t *index = lv_obj_create(page);
-    lv_obj_remove_style_all(index);
-    lv_obj_set_size(index, px(9), px(9));
-    lv_obj_set_pos(index, px(176), px(18));
-    lv_obj_set_style_bg_color(index, kRed, 0);
-    lv_obj_set_style_bg_opa(index, LV_OPA_COVER, 0);
-    lv_obj_set_style_transform_rotation(index, 450, 0);
-
-    ui.compass_heading = make_label(page, &lv_font_montserrat_48, kAmber, "359°");
-    lv_obj_align(ui.compass_heading, LV_ALIGN_CENTER, 0, px(-37));
-    ui.compass_cardinal = make_label(page, &lv_font_montserrat_20, kAmber, "N");
-    lv_obj_align(ui.compass_cardinal, LV_ALIGN_CENTER, 0, px(10));
-    ui.compass_speed = make_label(page, &lv_font_montserrat_20, kWhite, "72 km/h");
-    lv_obj_set_style_text_letter_space(ui.compass_speed, px(1), 0);
-    lv_obj_align(ui.compass_speed, LV_ALIGN_CENTER, 0, px(57));
 }
 
-void create_music_page() {
-    lv_obj_t *page = ui.pages[MOTO_UI_PAGE_MUSIC];
-    ui.music_source = make_label(page, &lv_font_montserrat_16, kQuiet, "APPLE MUSIC");
-    lv_obj_set_style_text_letter_space(ui.music_source, px(2), 0);
-    lv_obj_align(ui.music_source, LV_ALIGN_TOP_MID, 0, px(37));
-
-    ui.music_disc = lv_obj_create(page);
-    lv_obj_set_size(ui.music_disc, px(104), px(104));
-    lv_obj_align(ui.music_disc, LV_ALIGN_TOP_MID, 0, px(71));
-    lv_obj_set_style_radius(ui.music_disc, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(ui.music_disc, kGraphite, 0);
-    lv_obj_set_style_bg_opa(ui.music_disc, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(ui.music_disc, px(5), 0);
-    lv_obj_set_style_border_color(ui.music_disc, kIce, 0);
-    lv_obj_set_style_pad_all(ui.music_disc, 0, 0);
-    lv_obj_t *core = lv_obj_create(ui.music_disc);
-    lv_obj_set_size(core, px(30), px(30));
-    lv_obj_center(core);
-    lv_obj_set_style_radius(core, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(core, kBlack, 0);
-    lv_obj_set_style_bg_opa(core, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(core, 0, 0);
-
-    ui.music_title = make_label(page, &lv_font_montserrat_20, kWhite, "NIGHT RIDE");
-    lv_obj_set_width(ui.music_title, px(260));
-    lv_obj_set_style_text_align(ui.music_title, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_long_mode(ui.music_title, LV_LABEL_LONG_DOT);
-    lv_obj_align(ui.music_title, LV_ALIGN_TOP_MID, 0, px(190));
-    ui.music_artist = make_label(page, &lv_font_montserrat_16, kQuiet, "PHONE NOW PLAYING");
-    lv_obj_set_width(ui.music_artist, px(260));
-    lv_obj_set_style_text_align(ui.music_artist, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_long_mode(ui.music_artist, LV_LABEL_LONG_DOT);
-    lv_obj_align(ui.music_artist, LV_ALIGN_TOP_MID, 0, px(216));
-
-    static const char *labels[4] = {"<<", ">", ">>", "LIKE"};
-    static const int positions[4][3] = {
-        {72, 254, 54}, {153, 247, 62}, {234, 254, 54}, {147, 312, 66},
-    };
-    for(int i = 0; i < 4; ++i) {
-        ui.music_buttons[i] = lv_button_create(page);
-        lv_obj_set_size(ui.music_buttons[i], px(positions[i][2]),
-                        px(i == 3 ? 28 : positions[i][2]));
-        lv_obj_set_pos(ui.music_buttons[i], px(positions[i][0]),
-                       px(positions[i][1]));
-        lv_obj_set_style_radius(ui.music_buttons[i], LV_RADIUS_CIRCLE, 0);
-        lv_obj_set_style_bg_color(ui.music_buttons[i], i == 1 ? kWhite : kGraphite, 0);
-        lv_obj_set_style_bg_opa(ui.music_buttons[i], LV_OPA_COVER, 0);
-        lv_obj_set_style_shadow_width(ui.music_buttons[i], 0, 0);
-        lv_obj_set_style_border_width(ui.music_buttons[i], 0, 0);
-        // Pin the pressed appearance to the idle appearance. The LVGL default
-        // theme darkens and grows pressed buttons (recolor 35% + 3 px grow);
-        // on the ESP32 PPA render path that pre-composited recolor painted as
-        // a hard-edged yellow-green block over the round button. Identical
-        // pressed styles remove the visual state difference by construction.
-        lv_obj_set_style_bg_color(ui.music_buttons[i], i == 1 ? kWhite : kGraphite,
-                                  LV_STATE_PRESSED);
-        lv_obj_set_style_bg_opa(ui.music_buttons[i], LV_OPA_COVER,
-                                LV_STATE_PRESSED);
-        lv_obj_set_style_radius(ui.music_buttons[i], LV_RADIUS_CIRCLE,
-                                LV_STATE_PRESSED);
-        lv_obj_set_style_shadow_width(ui.music_buttons[i], 0, LV_STATE_PRESSED);
-        lv_obj_set_style_border_width(ui.music_buttons[i], 0, LV_STATE_PRESSED);
-        lv_obj_set_style_recolor_opa(ui.music_buttons[i], LV_OPA_TRANSP,
-                                     LV_STATE_PRESSED);
-        lv_obj_set_style_transform_width(ui.music_buttons[i], 0,
-                                         LV_STATE_PRESSED);
-        lv_obj_set_style_transform_height(ui.music_buttons[i], 0,
-                                          LV_STATE_PRESSED);
-        lv_obj_add_flag(ui.music_buttons[i], LV_OBJ_FLAG_GESTURE_BUBBLE);
-        lv_obj_add_event_cb(
-            ui.music_buttons[i], music_button_event, LV_EVENT_CLICKED,
-            reinterpret_cast<void *>(static_cast<std::intptr_t>(i)));
-        ui.music_button_labels[i] = make_label(
-            ui.music_buttons[i], i == 3 ? &lv_font_montserrat_16 : &lv_font_montserrat_20,
-            i == 1 ? kBlack : kWhite, labels[i]);
-        lv_obj_center(ui.music_button_labels[i]);
-    }
+void power_confirm_timeout(lv_timer_t *) {
+    disarm_power_confirm();
 }
 
 void device_button_event(lv_event_t *event) {
     const auto command = static_cast<moto_device_command_t>(
         reinterpret_cast<std::intptr_t>(lv_event_get_user_data(event)));
+    if(command == MOTO_DEVICE_CMD_POWER_OFF) {
+        if(!ui.device_power_confirm_armed) {
+            ui.device_power_confirm_armed = true;
+            lv_obj_set_style_bg_color(ui.device_power_btn, kRed, 0);
+            lv_obj_set_style_bg_color(ui.device_power_btn, kRed, LV_STATE_PRESSED);
+            lv_label_set_text(ui.device_power_lbl, "CONFIRMA");
+            lv_obj_set_style_text_color(ui.device_power_lbl, kBlack, 0);
+            if(ui.device_power_confirm_timer != nullptr) {
+                lv_timer_set_period(ui.device_power_confirm_timer,
+                                    kPowerConfirmTimeoutMs);
+                lv_timer_reset(ui.device_power_confirm_timer);
+                lv_timer_resume(ui.device_power_confirm_timer);
+            }
+            return;
+        }
+        disarm_power_confirm();
+    } else {
+        disarm_power_confirm();
+    }
     if(ui.device_callback != nullptr) {
         ui.device_callback(command, ui.device_callback_context);
     }
 }
 
-void configure_flat_btn(lv_obj_t *btn) {
-    lv_obj_set_style_bg_color(btn, kGraphite, 0);
+void configure_flat_btn(lv_obj_t *btn, lv_color_t bg) {
+    lv_obj_set_style_bg_color(btn, bg, 0);
     lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
     lv_obj_set_style_shadow_width(btn, 0, 0);
     lv_obj_set_style_border_width(btn, 0, 0);
-    lv_obj_set_style_bg_color(btn, kGraphite, LV_STATE_PRESSED);
+    lv_obj_set_style_pad_all(btn, 0, 0);
+    lv_obj_set_style_bg_color(btn, bg, LV_STATE_PRESSED);
     lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, LV_STATE_PRESSED);
     lv_obj_set_style_shadow_width(btn, 0, LV_STATE_PRESSED);
     lv_obj_set_style_border_width(btn, 0, LV_STATE_PRESSED);
@@ -1895,101 +1869,185 @@ void configure_flat_btn(lv_obj_t *btn) {
     lv_obj_add_flag(btn, LV_OBJ_FLAG_GESTURE_BUBBLE);
 }
 
+lv_obj_t *make_device_card(lv_obj_t *parent, int width, int height, int y) {
+    lv_obj_t *card = lv_obj_create(parent);
+    lv_obj_set_size(card, px(width), px(height));
+    lv_obj_align(card, LV_ALIGN_TOP_MID, 0, px(y));
+    lv_obj_set_style_radius(card, px(16), 0);
+    lv_obj_set_style_bg_color(card, kDarkCard, 0);
+    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(card, kGraphite, 0);
+    lv_obj_set_style_border_width(card, px(1), 0);
+    lv_obj_set_style_pad_all(card, 0, 0);
+    lv_obj_clear_flag(card, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(card, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    return card;
+}
+
 void create_device_page() {
     lv_obj_t *page = ui.pages[MOTO_UI_PAGE_DEVICE];
 
-    ui.device_title = make_label(page, &lv_font_montserrat_16, kQuiet, "DEVICE / SYSTEM");
-    lv_obj_set_style_text_letter_space(ui.device_title, px(2), 0);
-    lv_obj_align(ui.device_title, LV_ALIGN_TOP_MID, 0, px(26));
+    // Outer circular battery gauge around the top 250 degrees of the bezel.
+    ui.device_bat_arc = lv_arc_create(page);
+    lv_obj_set_size(ui.device_bat_arc, px(348), px(348));
+    lv_obj_center(ui.device_bat_arc);
+    lv_arc_set_rotation(ui.device_bat_arc, 145);
+    lv_arc_set_bg_angles(ui.device_bat_arc, 0, 250);
+    lv_arc_set_range(ui.device_bat_arc, 0, 100);
+    lv_arc_set_value(ui.device_bat_arc, 100);
+    lv_obj_remove_style(ui.device_bat_arc, nullptr, LV_PART_KNOB);
+    lv_obj_clear_flag(ui.device_bat_arc, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_arc_width(ui.device_bat_arc, px(4), LV_PART_MAIN);
+    lv_obj_set_style_arc_color(ui.device_bat_arc, kDarkCard, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(ui.device_bat_arc, px(4), LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(ui.device_bat_arc, kIce, LV_PART_INDICATOR);
 
-    // Section 1: Battery
-    lv_obj_t *bat_kicker = make_label(page, &lv_font_montserrat_16, kQuiet, "BATERIA");
-    lv_obj_set_pos(bat_kicker, px(55), px(56));
+    ui.device_title = make_label(page, &lv_font_montserrat_16, kQuiet, "SISTEMA");
+    lv_obj_set_style_text_letter_space(ui.device_title, px(3), 0);
+    lv_obj_align(ui.device_title, LV_ALIGN_TOP_MID, 0, px(24));
 
-    ui.device_battery_val = make_label(page, &lv_font_montserrat_28, kGreen, "--%");
-    lv_obj_set_pos(ui.device_battery_val, px(55), px(76));
+    // BLE status pill
+    ui.device_ble_pill = lv_obj_create(page);
+    lv_obj_set_size(ui.device_ble_pill, px(164), px(23));
+    lv_obj_align(ui.device_ble_pill, LV_ALIGN_TOP_MID, 0, px(46));
+    lv_obj_set_style_radius(ui.device_ble_pill, px(12), 0);
+    lv_obj_set_style_bg_color(ui.device_ble_pill, kDarkCard, 0);
+    lv_obj_set_style_bg_opa(ui.device_ble_pill, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(ui.device_ble_pill, kGraphite, 0);
+    lv_obj_set_style_border_width(ui.device_ble_pill, px(1), 0);
+    lv_obj_set_style_pad_all(ui.device_ble_pill, 0, 0);
+    lv_obj_clear_flag(ui.device_ble_pill, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(ui.device_ble_pill, LV_OBJ_FLAG_SCROLLABLE);
 
-    ui.device_battery_sub = make_label(page, &lv_font_montserrat_16, kSoft, "Leyendo...");
-    lv_obj_set_pos(ui.device_battery_sub, px(148), px(84));
+    ui.device_ble_dot = lv_obj_create(ui.device_ble_pill);
+    lv_obj_remove_style_all(ui.device_ble_dot);
+    lv_obj_set_size(ui.device_ble_dot, px(7), px(7));
+    lv_obj_align(ui.device_ble_dot, LV_ALIGN_LEFT_MID, px(12), 0);
+    lv_obj_set_style_radius(ui.device_ble_dot, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(ui.device_ble_dot, kQuiet, 0);
+    lv_obj_set_style_bg_opa(ui.device_ble_dot, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(ui.device_ble_dot, LV_OBJ_FLAG_CLICKABLE);
 
-    // Divider line 1
-    lv_obj_t *div1 = lv_obj_create(page);
-    lv_obj_remove_style_all(div1);
-    lv_obj_clear_flag(div1, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_size(div1, px(250), px(1));
-    lv_obj_align(div1, LV_ALIGN_TOP_MID, 0, px(116));
-    lv_obj_set_style_bg_color(div1, kGraphite, 0);
-    lv_obj_set_style_bg_opa(div1, LV_OPA_COVER, 0);
+    ui.device_ble_val = make_label(ui.device_ble_pill, &lv_font_montserrat_16,
+                                   kQuiet, "BLE ESPERANDO");
+    lv_obj_align(ui.device_ble_val, LV_ALIGN_LEFT_MID, px(24), 0);
 
-    // Section 2: Brightness
-    lv_obj_t *bright_kicker = make_label(page, &lv_font_montserrat_16, kQuiet, "BRILLO");
-    lv_obj_set_pos(bright_kicker, px(55), px(124));
+    // Card 1: Battery
+    lv_obj_t *bat_card = make_device_card(page, 244, 58, 76);
+    lv_obj_t *bat_kicker = make_label(bat_card, &lv_font_montserrat_16,
+                                      kQuiet, "BATERIA");
+    lv_obj_set_pos(bat_kicker, px(14), px(6));
 
-    ui.device_bright_val = make_label(page, &lv_font_montserrat_28, kWhite, "100%");
-    lv_obj_set_pos(ui.device_bright_val, px(55), px(144));
+    ui.device_battery_val = make_label(bat_card, &lv_font_montserrat_28,
+                                       kIce, "USB");
+    lv_obj_set_pos(ui.device_battery_val, px(14), px(25));
 
-    ui.device_bright_btn = lv_button_create(page);
-    lv_obj_set_size(ui.device_bright_btn, px(96), px(34));
-    lv_obj_set_pos(ui.device_bright_btn, px(205), px(142));
-    lv_obj_set_style_radius(ui.device_bright_btn, px(17), 0);
-    lv_obj_set_style_radius(ui.device_bright_btn, px(17), LV_STATE_PRESSED);
-    configure_flat_btn(ui.device_bright_btn);
-    lv_obj_add_event_cb(ui.device_bright_btn, device_button_event, LV_EVENT_CLICKED,
-                        reinterpret_cast<void *>(static_cast<std::intptr_t>(MOTO_DEVICE_CMD_CYCLE_BRIGHTNESS)));
-    ui.device_bright_btn_lbl = make_label(ui.device_bright_btn, &lv_font_montserrat_16, kWhite, "CAMBIAR");
-    lv_obj_center(ui.device_bright_btn_lbl);
+    ui.device_battery_sub = make_label(bat_card, &lv_font_montserrat_16,
+                                       kSoft, "Solo USB");
+    lv_obj_set_pos(ui.device_battery_sub, px(118), px(9));
 
-    // Divider line 2
-    lv_obj_t *div2 = lv_obj_create(page);
-    lv_obj_remove_style_all(div2);
-    lv_obj_clear_flag(div2, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_size(div2, px(250), px(1));
-    lv_obj_align(div2, LV_ALIGN_TOP_MID, 0, px(184));
-    lv_obj_set_style_bg_color(div2, kGraphite, 0);
-    lv_obj_set_style_bg_opa(div2, LV_OPA_COVER, 0);
+    ui.device_battery_volt = make_label(bat_card, &lv_font_montserrat_16,
+                                        kQuiet, "Cable USB");
+    lv_obj_set_pos(ui.device_battery_volt, px(118), px(31));
 
-    // Section 3: Volume
-    lv_obj_t *vol_kicker = make_label(page, &lv_font_montserrat_16, kQuiet, "VOLUMEN");
-    lv_obj_set_pos(vol_kicker, px(55), px(192));
+    // Card 2: Brightness with 4 step bars and - / + controls
+    lv_obj_t *bright_card = make_device_card(page, 252, 72, 142);
+    lv_obj_t *bright_kicker = make_label(bright_card, &lv_font_montserrat_16,
+                                         kQuiet, "BRILLO");
+    lv_obj_set_pos(bright_kicker, px(14), px(7));
 
-    ui.device_vol_val = make_label(page, &lv_font_montserrat_28, kWhite, "80%");
-    lv_obj_set_pos(ui.device_vol_val, px(55), px(212));
+    ui.device_bright_val = make_label(bright_card, &lv_font_montserrat_28,
+                                      kWhite, "100%");
+    lv_obj_set_pos(ui.device_bright_val, px(14), px(25));
 
-    ui.device_vol_minus_btn = lv_button_create(page);
-    lv_obj_set_size(ui.device_vol_minus_btn, px(42), px(34));
-    lv_obj_set_pos(ui.device_vol_minus_btn, px(205), px(210));
-    lv_obj_set_style_radius(ui.device_vol_minus_btn, px(17), 0);
-    lv_obj_set_style_radius(ui.device_vol_minus_btn, px(17), LV_STATE_PRESSED);
-    configure_flat_btn(ui.device_vol_minus_btn);
-    lv_obj_add_event_cb(ui.device_vol_minus_btn, device_button_event, LV_EVENT_CLICKED,
-                        reinterpret_cast<void *>(static_cast<std::intptr_t>(MOTO_DEVICE_CMD_VOL_DOWN)));
-    lv_obj_t *minus_lbl = make_label(ui.device_vol_minus_btn, &lv_font_montserrat_20, kWhite, "-");
+    for(int i = 0; i < 4; ++i) {
+        ui.device_bright_bars[i] = lv_obj_create(bright_card);
+        lv_obj_remove_style_all(ui.device_bright_bars[i]);
+        lv_obj_set_size(ui.device_bright_bars[i], px(16), px(5));
+        lv_obj_set_pos(ui.device_bright_bars[i], px(14 + i * 20), px(58));
+        lv_obj_set_style_radius(ui.device_bright_bars[i], px(2), 0);
+        lv_obj_set_style_bg_color(ui.device_bright_bars[i], kBaringOrange, 0);
+        lv_obj_set_style_bg_opa(ui.device_bright_bars[i], LV_OPA_COVER, 0);
+        lv_obj_clear_flag(ui.device_bright_bars[i], LV_OBJ_FLAG_CLICKABLE);
+    }
+
+    ui.device_bright_minus_btn = lv_button_create(bright_card);
+    lv_obj_set_size(ui.device_bright_minus_btn, px(44), px(42));
+    lv_obj_set_pos(ui.device_bright_minus_btn, px(144), px(15));
+    lv_obj_set_style_radius(ui.device_bright_minus_btn, px(12), 0);
+    lv_obj_set_style_radius(ui.device_bright_minus_btn, px(12), LV_STATE_PRESSED);
+    configure_flat_btn(ui.device_bright_minus_btn, kGraphite);
+    lv_obj_add_event_cb(
+        ui.device_bright_minus_btn, device_button_event, LV_EVENT_CLICKED,
+        reinterpret_cast<void *>(static_cast<std::intptr_t>(
+            MOTO_DEVICE_CMD_BRIGHTNESS_DOWN)));
+    lv_obj_t *minus_lbl = make_label(ui.device_bright_minus_btn,
+                                     &lv_font_montserrat_20, kWhite, "-");
     lv_obj_center(minus_lbl);
 
-    ui.device_vol_plus_btn = lv_button_create(page);
-    lv_obj_set_size(ui.device_vol_plus_btn, px(42), px(34));
-    lv_obj_set_pos(ui.device_vol_plus_btn, px(255), px(210));
-    lv_obj_set_style_radius(ui.device_vol_plus_btn, px(17), 0);
-    lv_obj_set_style_radius(ui.device_vol_plus_btn, px(17), LV_STATE_PRESSED);
-    configure_flat_btn(ui.device_vol_plus_btn);
-    lv_obj_add_event_cb(ui.device_vol_plus_btn, device_button_event, LV_EVENT_CLICKED,
-                        reinterpret_cast<void *>(static_cast<std::intptr_t>(MOTO_DEVICE_CMD_VOL_UP)));
-    lv_obj_t *plus_lbl = make_label(ui.device_vol_plus_btn, &lv_font_montserrat_20, kWhite, "+");
+    ui.device_bright_plus_btn = lv_button_create(bright_card);
+    lv_obj_set_size(ui.device_bright_plus_btn, px(44), px(42));
+    lv_obj_set_pos(ui.device_bright_plus_btn, px(196), px(15));
+    lv_obj_set_style_radius(ui.device_bright_plus_btn, px(12), 0);
+    lv_obj_set_style_radius(ui.device_bright_plus_btn, px(12), LV_STATE_PRESSED);
+    configure_flat_btn(ui.device_bright_plus_btn, kBaringOrange);
+    lv_obj_add_event_cb(
+        ui.device_bright_plus_btn, device_button_event, LV_EVENT_CLICKED,
+        reinterpret_cast<void *>(static_cast<std::intptr_t>(
+            MOTO_DEVICE_CMD_BRIGHTNESS_UP)));
+    lv_obj_t *plus_lbl = make_label(ui.device_bright_plus_btn,
+                                    &lv_font_montserrat_20, kBlack, "+");
     lv_obj_center(plus_lbl);
 
-    // Section 4: BLE & System Diag
-    ui.device_ble_val = make_label(page, &lv_font_montserrat_16, kQuiet, "BLUETOOTH: DESCONECTADO");
-    lv_obj_set_width(ui.device_ble_val, px(300));
-    lv_obj_set_style_text_align(ui.device_ble_val, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_align(ui.device_ble_val, LV_ALIGN_TOP_MID, 0, px(262));
+    // Bottom actions: Demo Ride toggle & Power Off (with 2-tap confirm)
+    ui.device_demo_btn = lv_button_create(page);
+    lv_obj_set_size(ui.device_demo_btn, px(114), px(38));
+    lv_obj_set_pos(ui.device_demo_btn, px(60), px(224));
+    lv_obj_set_style_radius(ui.device_demo_btn, px(19), 0);
+    lv_obj_set_style_radius(ui.device_demo_btn, px(19), LV_STATE_PRESSED);
+    configure_flat_btn(ui.device_demo_btn, kDarkCard);
+    lv_obj_set_style_border_color(ui.device_demo_btn, kIce, 0);
+    lv_obj_set_style_border_width(ui.device_demo_btn, px(1), 0);
+    lv_obj_set_style_border_color(ui.device_demo_btn, kIce, LV_STATE_PRESSED);
+    lv_obj_set_style_border_width(ui.device_demo_btn, px(1), LV_STATE_PRESSED);
+    lv_obj_add_event_cb(
+        ui.device_demo_btn, device_button_event, LV_EVENT_CLICKED,
+        reinterpret_cast<void *>(static_cast<std::intptr_t>(
+            MOTO_DEVICE_CMD_TOGGLE_DEMO)));
+    ui.device_demo_lbl = make_label(ui.device_demo_btn,
+                                    &lv_font_montserrat_16, kIce, "DEMO OFF");
+    lv_obj_center(ui.device_demo_lbl);
 
-    ui.device_diag_val = make_label(page, &lv_font_montserrat_16, kQuiet, "ESP32-S3 · 240 MHz");
-    lv_obj_set_width(ui.device_diag_val, px(300));
+    ui.device_power_btn = lv_button_create(page);
+    lv_obj_set_size(ui.device_power_btn, px(114), px(38));
+    lv_obj_set_pos(ui.device_power_btn, px(186), px(224));
+    lv_obj_set_style_radius(ui.device_power_btn, px(19), 0);
+    lv_obj_set_style_radius(ui.device_power_btn, px(19), LV_STATE_PRESSED);
+    configure_flat_btn(ui.device_power_btn, kDarkRedCard);
+    lv_obj_set_style_border_color(ui.device_power_btn, kRed, 0);
+    lv_obj_set_style_border_width(ui.device_power_btn, px(1), 0);
+    lv_obj_set_style_border_color(ui.device_power_btn, kRed, LV_STATE_PRESSED);
+    lv_obj_set_style_border_width(ui.device_power_btn, px(1), LV_STATE_PRESSED);
+    lv_obj_add_event_cb(
+        ui.device_power_btn, device_button_event, LV_EVENT_CLICKED,
+        reinterpret_cast<void *>(static_cast<std::intptr_t>(
+            MOTO_DEVICE_CMD_POWER_OFF)));
+    ui.device_power_lbl = make_label(ui.device_power_btn,
+                                     &lv_font_montserrat_16, kRed, "APAGAR");
+    lv_obj_center(ui.device_power_lbl);
+
+    ui.device_power_confirm_timer = lv_timer_create(
+        power_confirm_timeout, kPowerConfirmTimeoutMs, nullptr);
+    lv_timer_pause(ui.device_power_confirm_timer);
+
+    ui.device_diag_val = make_label(page, &lv_font_montserrat_16, kQuiet,
+                                    "ESP32-S3 | RAM 185 KB");
+    lv_obj_set_width(ui.device_diag_val, px(240));
     lv_obj_set_style_text_align(ui.device_diag_val, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_align(ui.device_diag_val, LV_ALIGN_TOP_MID, 0, px(286));
+    lv_obj_align(ui.device_diag_val, LV_ALIGN_TOP_MID, 0, px(278));
 
     ui.device.brightness_percent = 100;
-    ui.device.volume_percent = 80;
     ui.device.battery_percent = 0;
     ui.device.battery_present = 0;
     ui.device.free_heap_kb = 185;
@@ -2000,47 +2058,87 @@ void update_device_view() {
     if(ui.pages[MOTO_UI_PAGE_DEVICE] == nullptr) return;
 
     char bat_val_str[16];
-    char bat_sub_str[48];
+    char bat_sub_str[28];
+    char bat_volt_str[28];
+    lv_color_t arc_color = kIce;
+    uint8_t arc_pct = 100;
     if(ui.device.battery_present) {
         uint8_t pct = ui.device.battery_percent;
         if((pct == 0 || pct > 100) && ui.device.battery_voltage_mv >= 3300) {
-            pct = static_cast<uint8_t>(std::clamp((ui.device.battery_voltage_mv - 3300) * 100 / 900, 0, 100));
+            pct = static_cast<uint8_t>(std::clamp(
+                (ui.device.battery_voltage_mv - 3300) * 100 / 900, 0, 100));
         }
+        arc_pct = pct;
         std::snprintf(bat_val_str, sizeof(bat_val_str), "%u%%", pct);
+        std::snprintf(bat_volt_str, sizeof(bat_volt_str), "%.2f V  Li-Po",
+                      ui.device.battery_voltage_mv / 1000.0f);
         if(ui.device.battery_charging) {
-            std::snprintf(bat_sub_str, sizeof(bat_sub_str), "Cargando · %.2f V", ui.device.battery_voltage_mv / 1000.0f);
+            std::snprintf(bat_sub_str, sizeof(bat_sub_str), "Cargando");
+            arc_color = kIce;
             lv_obj_set_style_text_color(ui.device_battery_val, kIce, 0);
+            lv_obj_set_style_text_color(ui.device_battery_sub, kIce, 0);
         } else {
-            std::snprintf(bat_sub_str, sizeof(bat_sub_str), "En uso · %.2f V", ui.device.battery_voltage_mv / 1000.0f);
-            const lv_color_t color = pct > 20 ? kGreen : (pct > 10 ? kAmber : kRed);
-            lv_obj_set_style_text_color(ui.device_battery_val, color, 0);
+            std::snprintf(bat_sub_str, sizeof(bat_sub_str), "En uso");
+            arc_color = pct > 20 ? kGreen : (pct > 10 ? kAmber : kRed);
+            lv_obj_set_style_text_color(ui.device_battery_val, arc_color, 0);
+            lv_obj_set_style_text_color(ui.device_battery_sub, kSoft, 0);
         }
     } else {
         std::snprintf(bat_val_str, sizeof(bat_val_str), "USB");
-        std::snprintf(bat_sub_str, sizeof(bat_sub_str), "Alimentacion USB");
+        std::snprintf(bat_sub_str, sizeof(bat_sub_str), "Solo USB");
+        std::snprintf(bat_volt_str, sizeof(bat_volt_str), "Cable conectado");
+        arc_color = kIce;
         lv_obj_set_style_text_color(ui.device_battery_val, kIce, 0);
+        lv_obj_set_style_text_color(ui.device_battery_sub, kSoft, 0);
     }
+    lv_arc_set_value(ui.device_bat_arc, arc_pct);
+    lv_obj_set_style_arc_color(ui.device_bat_arc, arc_color, LV_PART_INDICATOR);
     lv_label_set_text(ui.device_battery_val, bat_val_str);
     lv_label_set_text(ui.device_battery_sub, bat_sub_str);
+    lv_label_set_text(ui.device_battery_volt, bat_volt_str);
 
+    const uint8_t bright = std::min<uint8_t>(ui.device.brightness_percent, 100);
     char bright_str[16];
-    std::snprintf(bright_str, sizeof(bright_str), "%u%%", ui.device.brightness_percent == 0 ? 100 : ui.device.brightness_percent);
+    std::snprintf(bright_str, sizeof(bright_str), "%u%%", bright);
     lv_label_set_text(ui.device_bright_val, bright_str);
+    const int lit_bars = bright >= 90 ? 4 : (bright >= 65 ? 3 : (bright >= 35 ? 2 : 1));
+    for(int i = 0; i < 4; ++i) {
+        lv_obj_set_style_bg_color(ui.device_bright_bars[i],
+                                  i < lit_bars ? kBaringOrange : kGraphite, 0);
+    }
 
-    char vol_str[16];
-    std::snprintf(vol_str, sizeof(vol_str), "%u%%", ui.device.volume_percent == 0 ? 80 : ui.device.volume_percent);
-    lv_label_set_text(ui.device_vol_val, vol_str);
-
-    if(ui.device.ble_connected) {
-        lv_label_set_text(ui.device_ble_val, "BLUETOOTH: CONECTADO");
+    const bool ble_on = ui.device.ble_connected != 0 ||
+                        ui.phone_connection == MOTO_UI_PHONE_ONLINE;
+    if(ble_on) {
+        lv_label_set_text(ui.device_ble_val, "BLE CONECTADO");
         lv_obj_set_style_text_color(ui.device_ble_val, kGreen, 0);
+        lv_obj_set_style_bg_color(ui.device_ble_dot, kGreen, 0);
+        lv_obj_set_style_bg_color(ui.device_ble_pill, kDarkGreenCard, 0);
+        lv_obj_set_style_border_color(ui.device_ble_pill, kGreen, 0);
     } else {
-        lv_label_set_text(ui.device_ble_val, "BLUETOOTH: DESCONECTADO");
+        lv_label_set_text(ui.device_ble_val, "BLE ESPERANDO");
         lv_obj_set_style_text_color(ui.device_ble_val, kQuiet, 0);
+        lv_obj_set_style_bg_color(ui.device_ble_dot, kQuiet, 0);
+        lv_obj_set_style_bg_color(ui.device_ble_pill, kDarkCard, 0);
+        lv_obj_set_style_border_color(ui.device_ble_pill, kGraphite, 0);
+    }
+
+    const bool demo_on = ui.demo_active || ui.device.demo_active != 0;
+    if(demo_on) {
+        lv_label_set_text(ui.device_demo_lbl, "DEMO ON");
+        lv_obj_set_style_text_color(ui.device_demo_lbl, kBlack, 0);
+        lv_obj_set_style_bg_color(ui.device_demo_btn, kIce, 0);
+        lv_obj_set_style_bg_color(ui.device_demo_btn, kIce, LV_STATE_PRESSED);
+    } else {
+        lv_label_set_text(ui.device_demo_lbl, "DEMO OFF");
+        lv_obj_set_style_text_color(ui.device_demo_lbl, kIce, 0);
+        lv_obj_set_style_bg_color(ui.device_demo_btn, kDarkCard, 0);
+        lv_obj_set_style_bg_color(ui.device_demo_btn, kDarkCard, LV_STATE_PRESSED);
     }
 
     char diag_str[48];
-    std::snprintf(diag_str, sizeof(diag_str), "ESP32-S3 · RAM: %lu KB LIBRE", static_cast<unsigned long>(ui.device.free_heap_kb));
+    std::snprintf(diag_str, sizeof(diag_str), "ESP32-S3 | RAM %lu KB",
+                  static_cast<unsigned long>(ui.device.free_heap_kb));
     lv_label_set_text(ui.device_diag_val, diag_str);
 }
 
@@ -2069,6 +2167,10 @@ extern "C" void moto_nav_ui_show_boot_screen(void) {
     if(ui.nav_success_timer != nullptr) {
         lv_timer_delete(ui.nav_success_timer);
         ui.nav_success_timer = nullptr;
+    }
+    if(ui.device_power_confirm_timer != nullptr) {
+        lv_timer_delete(ui.device_power_confirm_timer);
+        ui.device_power_confirm_timer = nullptr;
     }
     reset_ui_state();
     ui.screen = lv_screen_active();
@@ -2148,6 +2250,11 @@ extern "C" void moto_nav_ui_show_power_off_screen(void) {
         lv_timer_delete(ui.nav_success_timer);
         ui.nav_success_timer = nullptr;
     }
+    if(ui.device_power_confirm_timer != nullptr) {
+        lv_timer_delete(ui.device_power_confirm_timer);
+        ui.device_power_confirm_timer = nullptr;
+    }
+    ui.device_power_confirm_armed = false;
 
     lv_obj_clean(ui.screen);
     lv_obj_set_style_bg_color(ui.screen, LV_COLOR_MAKE(0x00, 0x00, 0x00), 0);
@@ -2164,7 +2271,7 @@ extern "C" void moto_nav_ui_show_power_off_screen(void) {
 
     lv_obj_t *status = make_label(ui.screen, &lv_font_montserrat_16,
                                   LV_COLOR_MAKE(0xFF, 0xFF, 0xFF),
-                                  "POWER OFF");
+                                  "APAGANDO");
     lv_obj_set_style_text_letter_space(status, px(4), 0);
     lv_obj_align(status, LV_ALIGN_CENTER, 0, px(35));
 }
@@ -2183,19 +2290,12 @@ extern "C" void moto_nav_ui_create(void) {
     }
     create_navigation_page();
     create_speed_page();
-    create_compass_page();
-    create_music_page();
     create_device_page();
     create_page_dots();
     // Press events are delivered to the topmost object under the finger, not
     // necessarily to its page. Register once across the finished tree so any
-    // touch reliably wakes the dots, including the map and music controls.
+    // touch reliably wakes the dots, including the map and system controls.
     install_interaction_wake(ui.screen);
-
-    moto_music_state_t initial_music = {
-        "APPLE MUSIC", "NIGHT RIDE", "PHONE NOW PLAYING", 1, 1, 0, 0,
-    };
-    moto_nav_ui_set_music_state(&initial_music);
 
     moto_ui_state_t initial{};
     initial.mode = MOTO_UI_ACQUIRING_FIX;
@@ -2213,12 +2313,10 @@ extern "C" void moto_nav_ui_set_state(const moto_ui_state_t *state) {
     }
     // Hidden pages do not need to be invalidated. Page changes immediately
     // apply a fresh snapshot through PhoneNavBridge, so this keeps every page
-    // correct while avoiding three full page redraws per navigation update.
+    // correct while avoiding extra redraws per navigation update.
     switch(ui.page) {
         case MOTO_UI_PAGE_NAVIGATION: update_navigation(state); break;
         case MOTO_UI_PAGE_SPEED: update_speedometer(state); break;
-        case MOTO_UI_PAGE_COMPASS: update_compass(state); break;
-        case MOTO_UI_PAGE_MUSIC:
         case MOTO_UI_PAGE_DEVICE:
         case MOTO_UI_PAGE_COUNT: break;
     }
@@ -2226,15 +2324,13 @@ extern "C" void moto_nav_ui_set_state(const moto_ui_state_t *state) {
 
 extern "C" void moto_nav_ui_set_motion_state(const moto_ui_state_t *state) {
     if(state == nullptr || ui.screen == nullptr || state->page != ui.page) return;
-    // QMI8658 samples arrive at high frequency. Only the route polyline or
-    // compass rose actually changes with yaw; labels, arcs and hidden pages
-    // remain untouched so LVGL submits a small, bounded dirty region.
+    // QMI8658 samples arrive at high frequency. Only the route polyline
+    // actually changes with yaw; labels, arcs and hidden pages remain
+    // untouched so LVGL submits a small, bounded dirty region.
     if(ui.page == MOTO_UI_PAGE_NAVIGATION) {
         update_building_geometry(state);
         update_road_geometry(state);
         update_route_geometry(state);
-    } else if(ui.page == MOTO_UI_PAGE_COMPASS) {
-        update_compass(state);
     }
 }
 
@@ -2264,6 +2360,7 @@ extern "C" void moto_nav_ui_set_phone_connection(
         }
     }
     refresh_lifecycle();
+    update_device_view();
 }
 
 extern "C" void moto_nav_ui_set_reduce_motion(uint8_t reduce_motion) {
@@ -2292,39 +2389,10 @@ extern "C" void moto_nav_ui_set_page_change_callback(
     ui.page_callback_context = context;
 }
 
-extern "C" void moto_nav_ui_set_music_state(const moto_music_state_t *state) {
-    if(state == nullptr || ui.screen == nullptr) return;
-    ui.music = *state;
-    copy_text(ui.music_source_text, sizeof(ui.music_source_text),
-              state->source_name, "PHONE MEDIA");
-    copy_text(ui.music_title_text, sizeof(ui.music_title_text),
-              state->track_title, "--");
-    copy_text(ui.music_artist_text, sizeof(ui.music_artist_text),
-              state->artist_name, "--");
-    ui.music.source_name = ui.music_source_text;
-    ui.music.track_title = ui.music_title_text;
-    ui.music.artist_name = ui.music_artist_text;
-    update_music_view();
-}
-
-extern "C" void moto_nav_ui_set_music_page_enabled(uint8_t enabled) {
-    if(ui.screen == nullptr) return;
-    ui.music_page_enabled = enabled != 0;
-    if(!ui.music_page_enabled && ui.page == MOTO_UI_PAGE_MUSIC) {
-        show_page(MOTO_UI_PAGE_NAVIGATION, true);
-    }
-    update_page_dots();
-}
-
-extern "C" void moto_nav_ui_set_music_command_callback(
-    moto_music_command_callback_t callback, void *context) {
-    ui.music_callback = callback;
-    ui.music_callback_context = context;
-}
-
 extern "C" void moto_nav_ui_set_demo_active(uint8_t enabled) {
     ui.demo_active = enabled != 0;
     refresh_lifecycle();
+    update_device_view();
 }
 
 extern "C" void moto_nav_ui_set_demo_change_callback(
@@ -2336,7 +2404,9 @@ extern "C" void moto_nav_ui_set_demo_change_callback(
 extern "C" void moto_nav_ui_set_device_state(const moto_device_state_t *state) {
     if(state == nullptr) return;
     ui.device = *state;
-    update_device_view();
+    if(ui.page == MOTO_UI_PAGE_DEVICE) {
+        update_device_view();
+    }
 }
 
 extern "C" void moto_nav_ui_set_device_command_callback(

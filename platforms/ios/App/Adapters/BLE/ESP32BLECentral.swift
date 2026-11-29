@@ -172,6 +172,11 @@ struct BLEMapSceneDelivery {
         pending = nil
         acknowledgedRevision = nil
     }
+
+    mutating func resetForRetry() {
+        pending = nil
+        timeoutCount = 0
+    }
 }
 
 @MainActor
@@ -205,6 +210,7 @@ final class ESP32BLECentral: NSObject {
     /// RX queue. Pace application frames instead of bursting every fragment in
     /// one run-loop turn.
     private static let writeWithoutResponsePacingMs: UInt64 = 15
+    private static let mediaStateCapability: UInt32 = 1 << 3
     private static let mapSceneCapability: UInt32 = 1 << 7
 
     private struct RouteGeometrySignature: Equatable {
@@ -230,6 +236,7 @@ final class ESP32BLECentral: NSObject {
     private var pendingMapScene: OfflineMapSceneWindow?
     private var mapSceneDelivery = BLEMapSceneDelivery()
     private var mapSceneFinalFrame: Data?
+    private var mapScenePausedUntilMs: UInt64 = 0
     private var shouldMaintainConnection = false
     private var protocolReady = false
     private var peerCapabilities: UInt32 = 0
@@ -241,7 +248,10 @@ final class ESP32BLECentral: NSObject {
     private var reconnectAttempt = 0
     private var reconnectTask: Task<Void, Never>?
     private var connectionTimeoutTask: Task<Void, Never>?
+    private var scanTimeoutTask: Task<Void, Never>?
     private var gattSetupTimeoutTask: Task<Void, Never>?
+    private var mtuWaitTask: Task<Void, Never>?
+    private var mtuWaitAttempted = false
     private var handshakeTask: Task<Void, Never>?
     private var heartbeatTask: Task<Void, Never>?
     private var heartbeatClock = BLESessionHeartbeatClock()
@@ -296,6 +306,8 @@ final class ESP32BLECentral: NSObject {
         cancelTransportTeardown()
         connectionTimeoutTask?.cancel()
         connectionTimeoutTask = nil
+        scanTimeoutTask?.cancel()
+        scanTimeoutTask = nil
         central.stopScan()
         if let peripheral {
             peripheral.delegate = nil
@@ -326,12 +338,35 @@ final class ESP32BLECentral: NSObject {
     }
 
     private func startScan() {
-        guard central.state == .poweredOn else { return }
+        guard central.state == .poweredOn, shouldMaintainConnection, !transportTeardownInProgress else { return }
+        if let connected = central.retrieveConnectedPeripherals(withServices: [Self.serviceUUID]).first {
+            attachAndConnect(connected)
+            return
+        }
         snapshot.connection = .scanning
         central.scanForPeripherals(
             withServices: [Self.serviceUUID],
             options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
         )
+        scanTimeoutTask?.cancel()
+        scanTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(12))
+            guard !Task.isCancelled,
+                  let self,
+                  self.shouldMaintainConnection,
+                  !self.transportTeardownInProgress,
+                  self.peripheral == nil
+            else { return }
+            self.scanTimeoutTask = nil
+            self.central.stopScan()
+            // Do not stay stuck in background-throttled scanning forever: reset
+            // fresh discovery so the next reconnect tries direct connect(known)
+            // again, which iOS services passively even while locked.
+            self.requiresFreshDiscovery = false
+            self.trace("scan timed out; falling back to reconnect backoff")
+            self.snapshot.connection = .failed(message: "Buscando dispositivo, reintentando...")
+            self.scheduleReconnect()
+        }
     }
 
     private func connectKnownPeripheralOrScan() {
@@ -348,6 +383,10 @@ final class ESP32BLECentral: NSObject {
                 return
             }
         }
+        if let connected = central.retrieveConnectedPeripherals(withServices: [Self.serviceUUID]).first {
+            attachAndConnect(connected)
+            return
+        }
         if requiresFreshDiscovery {
             startScan()
             return
@@ -359,16 +398,14 @@ final class ESP32BLECentral: NSObject {
             attachAndConnect(known)
             return
         }
-        if let connected = central.retrieveConnectedPeripherals(withServices: [Self.serviceUUID]).first {
-            attachAndConnect(connected)
-            return
-        }
         startScan()
     }
 
     private func attachAndConnect(_ peripheral: CBPeripheral) {
         guard shouldMaintainConnection, !transportTeardownInProgress else { return }
         requiresFreshDiscovery = false
+        scanTimeoutTask?.cancel()
+        scanTimeoutTask = nil
         central.stopScan()
         connectionTimeoutTask?.cancel()
         connectionTimeoutTask = nil
@@ -395,9 +432,10 @@ final class ESP32BLECentral: NSObject {
                   candidate.state != .connected
             else { return }
 
-            // A stale retrievePeripherals result can otherwise remain pending
-            // indefinitely and prevent discovery of a replacement device.
-            UserDefaults.standard.removeObject(forKey: Self.knownPeripheralKey)
+            // Preserve the known peripheral identifier across brief background
+            // disconnects; only alternate one bounded scan window before
+            // returning to direct connect(known).
+            self.requiresFreshDiscovery = true
             self.recoverFromTransportError("Tiempo de espera buscando dispositivo, reintentando...")
         }
     }
@@ -494,12 +532,33 @@ final class ESP32BLECentral: NSObject {
               let rx = phoneToDeviceCharacteristic,
               deviceToPhoneCharacteristic?.isNotifying == true
         else { return }
-        gattSetupTimeoutTask?.cancel()
-        gattSetupTimeoutTask = nil
-        gattSetupInProgress = false
         let writeType: CBCharacteristicWriteType = rx.properties.contains(.writeWithoutResponse)
             ? .withoutResponse
             : .withResponse
+        let initialMaximum = peripheral.maximumWriteValueLength(for: writeType)
+        if initialMaximum <= 20, !mtuWaitAttempted {
+            guard mtuWaitTask == nil else { return }
+            mtuWaitTask = Task { @MainActor [weak self, weak peripheral] in
+                try? await Task.sleep(for: .milliseconds(200))
+                guard !Task.isCancelled,
+                      let self,
+                      let peripheral,
+                      self.shouldMaintainConnection,
+                      !self.transportTeardownInProgress,
+                      peripheral === self.peripheral,
+                      self.codec == nil,
+                      !self.protocolReady
+                else { return }
+                self.mtuWaitTask = nil
+                self.mtuWaitAttempted = true
+                self.finishProtocolSetup(for: peripheral)
+            }
+            return
+        }
+        mtuWaitTask = nil
+        gattSetupTimeoutTask?.cancel()
+        gattSetupTimeoutTask = nil
+        gattSetupInProgress = false
         let maximum = peripheral.maximumWriteValueLength(for: writeType)
         let localMaximumFrameSize = max(
             BLEHandshakeGate.minimumFrameSize,
@@ -567,7 +626,7 @@ final class ESP32BLECentral: NSObject {
                 // Keeping the attempt count until here gives repeated GATT or
                 // handshake failures a real exponential backoff.
                 reconnectAttempt = 0
-                deviceHeartbeatTimeoutMs = handshake.deviceLivenessTimeoutMs
+                deviceHeartbeatTimeoutMs = max(10_000, handshake.deviceLivenessTimeoutMs)
                 snapshot.connection = .connected(
                     name: peripheral?.name ?? "MOTO GPS"
                 )
@@ -653,6 +712,9 @@ final class ESP32BLECentral: NSObject {
     private func clearProtocolState() {
         gattSetupTimeoutTask?.cancel()
         gattSetupTimeoutTask = nil
+        mtuWaitTask?.cancel()
+        mtuWaitTask = nil
+        mtuWaitAttempted = false
         handshakeTask?.cancel()
         handshakeTask = nil
         heartbeatTask?.cancel()
@@ -667,6 +729,7 @@ final class ESP32BLECentral: NSObject {
         lastRouteGeometrySignature = nil
         mapSceneDelivery = BLEMapSceneDelivery()
         mapSceneFinalFrame = nil
+        mapScenePausedUntilMs = 0
         phoneToDeviceCharacteristic = nil
         deviceToPhoneCharacteristic = nil
         codec = nil
@@ -693,6 +756,8 @@ final class ESP32BLECentral: NSObject {
         guard !transportTeardownInProgress else { return }
         trace("transport recovery: \(message)")
         let failedPeripheral = peripheral
+        scanTimeoutTask?.cancel()
+        scanTimeoutTask = nil
         central.stopScan()
         reconnectTask?.cancel()
         reconnectTask = nil
@@ -746,7 +811,7 @@ final class ESP32BLECentral: NSObject {
             self.peripheral?.delegate = nil
             self.peripheral = nil
             self.central.delegate = nil
-            self.requiresFreshDiscovery = true
+            self.requiresFreshDiscovery = false
             self.allowsStateRestoration = false
             self.central = CBCentralManager(
                 delegate: self,
@@ -858,6 +923,7 @@ final class ESP32BLECentral: NSObject {
 
     private func flushPendingMediaState() {
         guard protocolReady,
+              peerCapabilities & Self.mediaStateCapability != 0,
               let codec,
               let state = pendingMediaState
         else { return }
@@ -870,12 +936,28 @@ final class ESP32BLECentral: NSObject {
         }
     }
 
+    private func pauseMapSceneRetries(nowMs: UInt64) {
+        guard mapScenePausedUntilMs == 0 else { return }
+        mapScenePausedUntilMs = nowMs &+ 15_000
+        mapSceneFinalFrame = nil
+        trace("map delivery timed out 3 times; pausing map retries for 15s")
+    }
+
     private func flushPendingMapScene() {
         guard protocolReady,
               peerCapabilities & Self.mapSceneCapability != 0,
               let codec,
-              let scene = pendingMapScene,
-              mapSceneDelivery.shouldSend(revision: scene.revision,
+              let scene = pendingMapScene
+        else { return }
+
+        if mapScenePausedUntilMs != 0 {
+            let now = Self.monotonicMs()
+            guard now >= mapScenePausedUntilMs else { return }
+            mapScenePausedUntilMs = 0
+            mapSceneDelivery.resetForRetry()
+        }
+
+        guard mapSceneDelivery.shouldSend(revision: scene.revision,
                                           queuedFrames: outboundFrames.count)
         else { return }
 
@@ -994,7 +1076,7 @@ final class ESP32BLECentral: NSObject {
     private func scheduleReconnect() {
         guard shouldMaintainConnection else { return }
         reconnectTask?.cancel()
-        let delays: [UInt64] = [1, 2, 4, 8, 15, 30]
+        let delays: [UInt64] = [1, 2, 4, 8, 12, 15]
         let delay = delays[min(reconnectAttempt, delays.count - 1)]
         reconnectAttempt = min(reconnectAttempt + 1, delays.count - 1)
         reconnectTask = Task { @MainActor [weak self] in
@@ -1033,8 +1115,7 @@ final class ESP32BLECentral: NSObject {
                 do {
                     self.mapSceneDelivery.expire(nowMs: now)
                     if self.mapSceneDelivery.timeoutCount >= 3 {
-                        self.recoverFromTransportError("Transmisión de mapa no confirmada, reconectando...")
-                        return
+                        self.pauseMapSceneRetries(nowMs: now)
                     }
                     try self.send(
                         codec.encodeHeartbeat(
@@ -1164,6 +1245,8 @@ extension ESP32BLECentral: @preconcurrency CBCentralManagerDelegate {
         if central.state == .poweredOn, shouldMaintainConnection {
             if reconnectTask == nil { connectKnownPeripheralOrScan() }
         } else if central.state != .poweredOn {
+            scanTimeoutTask?.cancel()
+            scanTimeoutTask = nil
             reconnectTask?.cancel()
             reconnectTask = nil
             connectionTimeoutTask?.cancel()
@@ -1417,7 +1500,7 @@ extension ESP32BLECentral: @preconcurrency CBPeripheralDelegate {
                                                 status: ack.status) {
                     trace("map acknowledged sequence=\(ack.acknowledgedSequence) status=\(ack.status)")
                     if mapSceneDelivery.timeoutCount >= 3 {
-                        recoverFromTransportError("Error continuo de recepción de mapa, reconectando...")
+                        pauseMapSceneRetries(nowMs: Self.monotonicMs())
                         return
                     }
                     flushPendingMapScene()

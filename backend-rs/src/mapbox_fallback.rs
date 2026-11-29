@@ -172,6 +172,10 @@ pub async fn fetch_mapbox_routes(
     }
 
     let json: Value = res.json().await.map_err(|e| e.to_string())?;
+    parse_mapbox_routes(&json)
+}
+
+pub fn parse_mapbox_routes(json: &Value) -> Result<Vec<RouteBundle>, String> {
     let raw_routes = json
         .get("routes")
         .and_then(|v| v.as_array())
@@ -213,7 +217,7 @@ pub async fn fetch_mapbox_routes(
         let mut maneuvers = Vec::new();
         let mut traffic = Vec::new();
         let mut maneuver_id = 1;
-        let mut route_offset_m = 0.0;
+        let mut route_offset_m: f64 = 0.0;
 
         if let Some(legs) = r.get("legs").and_then(|l| l.as_array()) {
             for leg in legs {
@@ -242,10 +246,11 @@ pub async fn fetch_mapbox_routes(
                             .and_then(|v| v.as_u64())
                             .unwrap_or(0) as u32;
 
+                        // Mapbox Directions attaches `step.maneuver` to the START of each step.
                         maneuvers.push(Maneuver {
                             id: maneuver_id,
                             maneuver_type: map_maneuver(man_type, man_modifier),
-                            route_offset_m: (route_offset_m + step_dist).round(),
+                            route_offset_m: route_offset_m.round(),
                             road_name: name.to_string(),
                             instruction: instruction.to_string(),
                             roundabout_exit: exit,

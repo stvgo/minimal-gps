@@ -86,6 +86,7 @@ class BleProtocolEngine(
     private var pendingMapScene: MapScene? = null
     private var mapSceneDelivery = BleMapSceneDelivery()
     private var mapSceneFinalFrame: ByteArray? = null
+    private var mapScenePausedUntilMs = 0L
 
     private val commandIdBySequence = HashMap<Int, Int>()
     private val commandStatusById = HashMap<Int, BleCommandDisposition>()
@@ -126,6 +127,7 @@ class BleProtocolEngine(
         lastRouteGeometrySignature = null
         mapSceneDelivery = BleMapSceneDelivery()
         mapSceneFinalFrame = null
+        mapScenePausedUntilMs = 0L
         sink = null
         codec?.close()
         codec = null
@@ -222,7 +224,7 @@ class BleProtocolEngine(
                 if (mapSceneDelivery.acknowledge(inbound.acknowledgedSequence, inbound.status)) {
                     trace("map acknowledged sequence=${inbound.acknowledgedSequence} status=${inbound.status}")
                     if (mapSceneDelivery.timeoutCount >= 3) {
-                        fail("周边地图连续接收失败，正在重新连接")
+                        pauseMapSceneRetries(clock())
                         return
                     }
                     flushPendingMapScene()
@@ -285,7 +287,7 @@ class BleProtocolEngine(
                     handshakeJob = null
                     protocolReady = true
                     peerCapabilities = value.capabilities
-                    deviceHeartbeatTimeoutMs = gate.deviceLivenessTimeoutMs
+                    deviceHeartbeatTimeoutMs = maxOf(10_000L, gate.deviceLivenessTimeoutMs)
                     lastValidDeviceFrameAtMs = clock()
                     startHeartbeat()
                     onProtocolReady?.invoke()
@@ -453,7 +455,7 @@ class BleProtocolEngine(
     private fun flushPendingMediaState() {
         val codec = codec ?: return
         val state = pendingMediaState ?: return
-        if (!protocolReady) return
+        if (!protocolReady || peerCapabilities and BleHandshakeGate.CAPABILITY_MEDIA_STATE == 0L) return
         try {
             send(codec.encodeMediaState(state))
         } catch (error: Exception) {
@@ -461,10 +463,22 @@ class BleProtocolEngine(
         }
     }
 
+    private fun pauseMapSceneRetries(nowMs: Long) {
+        if (mapScenePausedUntilMs != 0L) return
+        mapScenePausedUntilMs = nowMs + 15_000L
+        mapSceneFinalFrame = null
+        trace("map delivery timed out 3 times; pausing map retries for 15s")
+    }
+
     private fun flushPendingMapScene() {
         val codec = codec ?: return
         val scene = pendingMapScene ?: return
         if (!protocolReady || peerCapabilities and BleHandshakeGate.CAPABILITY_MAP_SCENE == 0L) return
+        if (mapScenePausedUntilMs != 0L) {
+            if (clock() < mapScenePausedUntilMs) return
+            mapScenePausedUntilMs = 0L
+            mapSceneDelivery.resetForRetry()
+        }
         if (!mapSceneDelivery.shouldSend(scene.revision, outbound.size)) return
         try {
             val frames = codec.encodeMapScene(scene.input)
@@ -495,8 +509,7 @@ class BleProtocolEngine(
                 try {
                     mapSceneDelivery.expire(now)
                     if (mapSceneDelivery.timeoutCount >= 3) {
-                        fail("周边地图传输未确认，正在重新连接")
-                        return@launch
+                        pauseMapSceneRetries(now)
                     }
                     send(codec.encodeHeartbeat(sessionId, elapsed))
                     flushPendingMapScene()

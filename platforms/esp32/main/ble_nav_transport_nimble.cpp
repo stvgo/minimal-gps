@@ -7,6 +7,7 @@
 #include "connection_epoch_gate.hpp"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "host/ble_att.h"
 #include "host/ble_gatt.h"
 #include "host/ble_hs.h"
 #include "host/ble_uuid.h"
@@ -215,24 +216,49 @@ int BleNavTransport::gap_event(ble_gap_event* event, void* argument) {
   switch (event->type) {
     case BLE_GAP_EVENT_CONNECT:
       if (event->connect.status == 0) {
+        self->advertising_.store(false);
         self->connection_handle_.store(event->connect.conn_handle);
         self->connected_.store(true);
         // With a restored iOS bond NimBLE can report encryption and the TX
         // subscription before it delivers CONNECT to this callback. DISCONNECT
         // already clears both flags, so do not erase those valid early events
         // here or the first Device Ready response will be suppressed forever.
-        self->max_frame_size_.store(20);
+        const std::uint16_t initial_mtu =
+            ble_att_mtu(event->connect.conn_handle);
+        const std::uint16_t initial_frame = initial_mtu > 3
+            ? static_cast<std::uint16_t>(std::min<std::size_t>(
+                  initial_mtu - 3U, kMaximumFrameSize))
+            : 20U;
+        self->max_frame_size_.store(initial_frame);
         self->peer_max_frame_size_.store(20);
         self->session_id_.store(0);
         self->connection_epoch_.fetch_add(1);
+
+        // Request motorcycle-resilient connection parameters: low latency
+        // for 5 Hz + MapScene updates while allowing up to 6 s supervision
+        // timeout across brief pocket/body RF shielding fades.
+        ble_gap_upd_params conn_params{};
+        conn_params.itvl_min = 12;
+        conn_params.itvl_max = 24;
+        conn_params.latency = 0;
+        conn_params.supervision_timeout = 600;
+        conn_params.min_ce_len = 0;
+        conn_params.max_ce_len = 0;
+        const int upd_rc =
+            ble_gap_update_params(event->connect.conn_handle, &conn_params);
+        if (upd_rc != 0) {
+          ESP_LOGD(kTag, "conn param update request rc=%d", upd_rc);
+        }
+
         ESP_LOGI(kTag,
-                 "iPhone connected; handle=%u encrypted=%u subscribed=%u",
-                 event->connect.conn_handle,
+                 "iPhone connected; handle=%u mtu=%u encrypted=%u subscribed=%u",
+                 event->connect.conn_handle, initial_mtu,
                  self->encrypted_.load() ? 1U : 0U,
                  self->subscribed_.load() ? 1U : 0U);
       } else {
         ESP_LOGW(kTag, "connection failed: status=%d",
                  event->connect.status);
+        self->advertising_.store(false);
         self->advertise();
       }
       return 0;
@@ -243,6 +269,7 @@ int BleNavTransport::gap_event(ble_gap_event* event, void* argument) {
       self->connected_.store(false);
       self->encrypted_.store(false);
       self->subscribed_.store(false);
+      self->advertising_.store(false);
       self->connection_handle_.store(kNoConnection);
       self->peer_max_frame_size_.store(20);
       self->session_id_.store(0);
@@ -273,7 +300,10 @@ int BleNavTransport::gap_event(ble_gap_event* event, void* argument) {
     }
 
     case BLE_GAP_EVENT_ADV_COMPLETE:
-      self->advertise();
+      self->advertising_.store(false);
+      if (!self->connected_.load()) {
+        self->advertise();
+      }
       return 0;
 
     case BLE_GAP_EVENT_REPEAT_PAIRING: {
@@ -339,12 +369,18 @@ void BleNavTransport::advertise() {
     return;
   }
 
+  last_adv_attempt_ms_.store(static_cast<std::uint32_t>(monotonic_ms()));
   ble_gap_adv_params parameters{};
   parameters.conn_mode = BLE_GAP_CONN_MODE_UND;
   parameters.disc_mode = BLE_GAP_DISC_MODE_GEN;
+  parameters.itvl_min = 0x0030;  // 30 ms fast advertising for quick reconnect
+  parameters.itvl_max = 0x0050;  // 50 ms
   result = ble_gap_adv_start(own_address_type_, nullptr, BLE_HS_FOREVER,
                              &parameters, gap_event, this);
-  if (result != 0 && result != BLE_HS_EALREADY) {
+  if (result == 0 || result == BLE_HS_EALREADY) {
+    advertising_.store(true);
+  } else {
+    advertising_.store(false);
     ESP_LOGE(kTag, "advertising start failed: rc=%d", result);
   }
 }
@@ -516,8 +552,8 @@ void BleNavTransport::run_rx_worker() {
         last_tx_ms_.store(static_cast<std::uint32_t>(now));
         const std::uint64_t timeout = std::clamp<std::uint64_t>(
             static_cast<std::uint64_t>(
-                phone_status->heartbeat_interval_ms) * 3U,
-            1'500U, 15'000U);
+                phone_status->heartbeat_interval_ms) * 8U,
+            8'000U, 20'000U);
         watchdog_.set_timeout(timeout);
       }
 
@@ -572,12 +608,12 @@ void BleNavTransport::run_rx_worker() {
     const std::uint64_t now = monotonic_ms();
     service_pending_ack(now);
 
-    bool awaiting_ack = false;
-    if (xSemaphoreTake(tx_mutex_, 0) == pdTRUE) {
-      awaiting_ack = pending_ack_.active;
-      xSemaphoreGive(tx_mutex_);
+    if (!connected_.load() && !advertising_.load() && ble_hs_synced() != 0 &&
+        static_cast<std::uint32_t>(now) - last_adv_attempt_ms_.load() >= 1'000U) {
+      advertise();
     }
-    if (!awaiting_ack && protocol_ready && session_id_.load() != 0 &&
+
+    if (protocol_ready && session_id_.load() != 0 &&
         connected_.load() && encrypted_.load() && subscribed_.load() &&
         static_cast<std::uint32_t>(now) - last_tx_ms_.load() >= 1'000U) {
       moto::ble::Heartbeat heartbeat;
@@ -619,15 +655,13 @@ void BleNavTransport::send_connection_status(
   status.capabilities = moto::ble::CapabilityNavigation |
                         moto::ble::CapabilityRouteGeometry |
                         moto::ble::CapabilityTraffic |
-                        moto::ble::CapabilityMediaState |
                         moto::ble::CapabilityTouchCommands |
-                        moto::ble::CapabilityMusicCommands |
                         moto::ble::CapabilityCommandAck |
                         moto::ble::CapabilityMapScene;
   status.session_id = session_id;
   status.max_frame_size =
       static_cast<std::uint16_t>(negotiated_frame_size());
-  status.heartbeat_interval_ms = 1'000;
+  status.heartbeat_interval_ms = 2'500;
   send_message(moto::ble::Message{status}, moto::ble::Urgent);
 }
 
@@ -707,8 +741,15 @@ bool BleNavTransport::notify_frames(
 }
 
 std::size_t BleNavTransport::negotiated_frame_size() const noexcept {
-  const std::size_t local = std::min<std::size_t>(max_frame_size_.load(),
-                                                  kMaximumFrameSize);
+  std::size_t local = std::min<std::size_t>(max_frame_size_.load(),
+                                            kMaximumFrameSize);
+  const std::uint16_t handle = connection_handle_.load();
+  if (local <= 20U && connected_.load() && handle != kNoConnection) {
+    const std::uint16_t live_mtu = ble_att_mtu(handle);
+    if (live_mtu > 23U) {
+      local = std::min<std::size_t>(live_mtu - 3U, kMaximumFrameSize);
+    }
+  }
   const std::size_t peer = peer_max_frame_size_.load();
   return std::clamp<std::size_t>(std::min(local, peer),
                                  moto::ble::kFrameOverhead + 1U,

@@ -1013,6 +1013,20 @@ extern "C" uint8_t board_port_cycle_brightness(void) {
   return new_level;
 }
 
+extern "C" uint8_t board_port_step_brightness(int8_t delta) {
+  constexpr uint8_t kLastIndex =
+      (sizeof(kBrightnessSteps) / sizeof(kBrightnessSteps[0])) - 1U;
+  if (delta > 0 && s_brightness_index > 0) {
+    --s_brightness_index;
+  } else if (delta < 0 && s_brightness_index < kLastIndex) {
+    ++s_brightness_index;
+  }
+  uint8_t new_level = kBrightnessSteps[s_brightness_index];
+  board_port_set_brightness(new_level);
+  ESP_LOGI(kTag, "AMOLED brightness stepped to %u%%", new_level);
+  return new_level;
+}
+
 extern "C" uint8_t board_port_get_brightness(void) {
   return kBrightnessSteps[s_brightness_index];
 }

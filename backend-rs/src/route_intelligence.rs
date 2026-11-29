@@ -526,14 +526,17 @@ pub fn score_single_route(
 ) -> ScoredRoute {
     let base_s = (bundle.total_duration_s as f64).max(1.0);
 
-    // 1. Turn friction penalty across maneuvers
+    // 1. Turn friction penalty and arterial continuity across step spans
     let mut turn_penalty_s = 0.0;
     let mut arterial_dist_m = 0.0;
-    let mut prev_offset = 0.0;
 
-    for m in &bundle.maneuvers {
-        let step_len = (m.route_offset_m - prev_offset).max(0.0);
-        prev_offset = m.route_offset_m;
+    for (idx, m) in bundle.maneuvers.iter().enumerate() {
+        let next_offset = bundle
+            .maneuvers
+            .get(idx + 1)
+            .map(|n| n.route_offset_m)
+            .unwrap_or(bundle.total_distance_m);
+        let step_len = (next_offset - m.route_offset_m).max(0.0);
 
         turn_penalty_s += match m.maneuver_type.as_str() {
             "u_turn_left" | "u_turn_right" => 22.0,

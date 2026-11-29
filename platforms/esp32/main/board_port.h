@@ -64,6 +64,9 @@ esp_err_t board_port_set_brightness(uint8_t percent);
 /** Cycle AMOLED brightness (100% -> 75% -> 45% -> 15% -> 100%). Returns new level. */
 uint8_t board_port_cycle_brightness(void);
 
+/** Step AMOLED brightness up (delta > 0) or down (delta < 0) without wrap. */
+uint8_t board_port_step_brightness(int8_t delta);
+
 /** Get current AMOLED brightness level (0-100%). */
 uint8_t board_port_get_brightness(void);
 

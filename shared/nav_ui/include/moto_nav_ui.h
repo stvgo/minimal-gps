@@ -56,18 +56,9 @@ typedef enum {
 typedef enum {
     MOTO_UI_PAGE_NAVIGATION = 0,
     MOTO_UI_PAGE_SPEED,
-    MOTO_UI_PAGE_COMPASS,
-    MOTO_UI_PAGE_MUSIC,
     MOTO_UI_PAGE_DEVICE,
     MOTO_UI_PAGE_COUNT,
 } moto_ui_page_t;
-
-typedef enum {
-    MOTO_MUSIC_PREVIOUS = 0,
-    MOTO_MUSIC_TOGGLE_PLAYBACK,
-    MOTO_MUSIC_NEXT,
-    MOTO_MUSIC_LIKE,
-} moto_music_command_t;
 
 typedef struct {
     /* Native pixel coordinates in the single 466 x 466 shared canvas. */
@@ -92,34 +83,24 @@ typedef struct {
 } moto_ui_building_span_t;
 
 typedef struct {
-    const char *source_name;
-    const char *track_title;
-    const char *artist_name;
-    uint8_t connected;
-    uint8_t playing;
-    uint8_t like_available;
-    uint8_t liked;
-} moto_music_state_t;
-
-typedef struct {
     uint8_t battery_percent;
     uint8_t battery_charging;
     uint8_t battery_present;
     uint16_t battery_voltage_mv;
     uint8_t brightness_percent;
-    uint8_t volume_percent;
     uint8_t ble_connected;
+    uint8_t demo_active;
     uint32_t free_heap_kb;
 } moto_device_state_t;
 
 typedef enum {
     MOTO_DEVICE_CMD_CYCLE_BRIGHTNESS = 0,
-    MOTO_DEVICE_CMD_VOL_DOWN,
-    MOTO_DEVICE_CMD_VOL_UP,
+    MOTO_DEVICE_CMD_BRIGHTNESS_DOWN,
+    MOTO_DEVICE_CMD_BRIGHTNESS_UP,
+    MOTO_DEVICE_CMD_TOGGLE_DEMO,
+    MOTO_DEVICE_CMD_POWER_OFF,
 } moto_device_command_t;
 
-typedef void (*moto_music_command_callback_t)(moto_music_command_t command,
-                                               void *context);
 typedef void (*moto_device_command_callback_t)(moto_device_command_t command,
                                                void *context);
 typedef void (*moto_page_change_callback_t)(moto_ui_page_t page,
@@ -180,11 +161,6 @@ void moto_nav_ui_set_page(moto_ui_page_t page);
 moto_ui_page_t moto_nav_ui_get_page(void);
 void moto_nav_ui_set_page_change_callback(
     moto_page_change_callback_t callback,
-    void *context);
-void moto_nav_ui_set_music_state(const moto_music_state_t *state);
-void moto_nav_ui_set_music_page_enabled(uint8_t enabled);
-void moto_nav_ui_set_music_command_callback(
-    moto_music_command_callback_t callback,
     void *context);
 void moto_nav_ui_set_device_state(const moto_device_state_t *state);
 void moto_nav_ui_set_device_command_callback(

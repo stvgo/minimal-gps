@@ -212,33 +212,59 @@ void test_clearing_geometry_leaves_no_residue() {
   CHECK(redrawn.hash == route_frame.hash);
 }
 
-void test_music_page_state_and_fallback() {
-  moto_nav_ui_set_music_page_enabled(1);
-  moto_nav_ui_set_page(MOTO_UI_PAGE_MUSIC);
-  CHECK(moto_nav_ui_get_page() == MOTO_UI_PAGE_MUSIC);
+void test_device_page_and_three_page_navigation() {
+  static_assert(MOTO_UI_PAGE_COUNT == 3,
+                "UI must expose Navigation, Speed, and Device pages only");
+  moto_nav_ui_set_page(MOTO_UI_PAGE_DEVICE);
+  CHECK(moto_nav_ui_get_page() == MOTO_UI_PAGE_DEVICE);
 
-  moto_music_state_t music{};
-  music.connected = 1;
-  music.playing = 1;
-  music.like_available = 1;
-  music.source_name = "NetEase";
-  music.track_title = "公路之歌";
-  music.artist_name = "新裤子";
-  moto_nav_ui_set_music_state(&music);
-  const Frame titled = capture();
+  moto_device_state_t usb_state{};
+  usb_state.battery_present = 0;
+  usb_state.brightness_percent = 100;
+  usb_state.ble_connected = 0;
+  usb_state.demo_active = 0;
+  usb_state.free_heap_kb = 190;
+  moto_nav_ui_set_device_state(&usb_state);
+  const Frame usb_frame = capture();
 
-  // Emptying the strings must visibly clear the labels (no stale text).
-  moto_music_state_t empty_state{};
-  empty_state.connected = 1;
-  moto_nav_ui_set_music_state(&empty_state);
-  const Frame emptied = capture();
-  CHECK(titled.hash != emptied.hash);
+  moto_device_state_t bat_state{};
+  bat_state.battery_present = 1;
+  bat_state.battery_charging = 1;
+  bat_state.battery_percent = 84;
+  bat_state.battery_voltage_mv = 4'120;
+  bat_state.brightness_percent = 45;
+  bat_state.ble_connected = 1;
+  bat_state.demo_active = 1;
+  bat_state.free_heap_kb = 180;
+  moto_nav_ui_set_device_state(&bat_state);
+  const Frame bat_frame = capture();
+  CHECK(usb_frame.hash != bat_frame.hash);
 
-  // Disabling the music page while it is on screen must fall back to the
-  // navigation page; re-enabling must not restore it by itself.
-  moto_nav_ui_set_music_page_enabled(0);
-  pump();
-  CHECK(moto_nav_ui_get_page() != MOTO_UI_PAGE_MUSIC);
+  // Incoming Navigation updates must not kick the user out of System settings.
+  moto_ui_state_t nav = base_state();
+  fill_route(nav, 6);
+  moto_nav_ui_set_state(&nav);
+  CHECK(moto_nav_ui_get_page() == MOTO_UI_PAGE_DEVICE);
+
+  moto_nav_ui_set_page(MOTO_UI_PAGE_NAVIGATION);
+  CHECK(moto_nav_ui_get_page() == MOTO_UI_PAGE_NAVIGATION);
+
+  // Verify live speed fallback (when speed_limit_kph == 0), rerouting status,
+  // and arrived state produce distinct deterministic frames.
+  nav.speed_limit_kph = 0;
+  nav.speed_kph = 64;
+  moto_nav_ui_set_state(&nav);
+  const Frame live_speed_frame = capture();
+
+  nav.mode = MOTO_UI_REROUTING;
+  moto_nav_ui_set_state(&nav);
+  const Frame reroute_frame = capture();
+  CHECK(reroute_frame.hash != live_speed_frame.hash);
+
+  nav.mode = MOTO_UI_ARRIVED;
+  moto_nav_ui_set_state(&nav);
+  const Frame arrived_frame = capture();
+  CHECK(arrived_frame.hash != reroute_frame.hash);
 }
 
 void test_phone_lifecycle_renders_deterministically() {
@@ -434,7 +460,7 @@ int main(int argc, char **argv) {
 
   test_frames_are_deterministic();
   test_clearing_geometry_leaves_no_residue();
-  test_music_page_state_and_fallback();
+  test_device_page_and_three_page_navigation();
   test_phone_lifecycle_renders_deterministically();
   test_demo_mode_visual_contract();
   test_capacity_payloads_render_stably();

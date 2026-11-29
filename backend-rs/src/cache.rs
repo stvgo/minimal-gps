@@ -5,12 +5,12 @@ use std::{
 };
 use tokio::sync::RwLock;
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct CacheEntry<V> {
     value: V,
     inserted_at: Instant,
     expires_at: Instant,
-    last_access: u64,
+    last_access: AtomicU64,
 }
 
 pub struct TtlCache<V> {
@@ -47,6 +47,8 @@ impl<V: Clone> TtlCache<V> {
                         return None;
                     }
                 }
+                let access = self.tick.fetch_add(1, Ordering::Relaxed);
+                entry.last_access.store(access, Ordering::Relaxed);
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 return Some(entry.value.clone());
             }
@@ -65,7 +67,7 @@ impl<V: Clone> TtlCache<V> {
             while guard.len() >= self.max_entries {
                 if let Some(oldest_key) = guard
                     .iter()
-                    .min_by_key(|(_, v)| v.last_access)
+                    .min_by_key(|(_, v)| v.last_access.load(Ordering::Relaxed))
                     .map(|(k, _)| k.clone())
                 {
                     guard.remove(&oldest_key);
@@ -81,7 +83,7 @@ impl<V: Clone> TtlCache<V> {
                 value,
                 inserted_at: now,
                 expires_at: now + ttl,
-                last_access: access,
+                last_access: AtomicU64::new(access),
             },
         );
     }

@@ -30,7 +30,7 @@ use route_intelligence::{
     colombia_hour_from_ms, current_epoch_ms, synthesize_learned_route_bundle, RouteMemoryStore,
 };
 use std::{collections::HashMap, env, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
-use tower_http::cors::CorsLayer;
+use tower_http::{cors::CorsLayer, trace::TraceLayer};
 use tracing::{error, info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -97,6 +97,7 @@ async fn main() {
     }
 
     let data_dir = env::var("MOTO_DATA_DIR")
+        .or_else(|_| env::var("RAILWAY_VOLUME_MOUNT_PATH"))
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("data"));
     let memory = Arc::new(RouteMemoryStore::load_or_new(data_dir.join("learned_routes.json")));
@@ -116,6 +117,7 @@ async fn main() {
         .unwrap_or_else(|_| PathBuf::from("app-debug.apk"));
 
     let http_client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(4))
         .timeout(Duration::from_secs(9))
         .build()
         .expect("failed to create reqwest client");
@@ -185,6 +187,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/map/cities", get(search_map_cities))
         .route("/moto-gps.apk", get(serve_apk))
         .route("/app-debug.apk", get(serve_apk))
+        .layer(TraceLayer::new_for_http())
         .layer(CorsLayer::permissive())
         .with_state(state)
 }
@@ -245,6 +248,7 @@ async fn healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let (pl_entries, pl_hits, pl_misses) = state.places_cache.stats().await;
     let (rt_entries, rt_hits, rt_misses) = state.routes_cache.stats().await;
     let (trips_count, corridor_cells) = state.memory.stats().await;
+    let map_source = state.map_tiles.status().await;
 
     Json(serde_json::json!({
         "status": "ok",
@@ -278,11 +282,7 @@ async fn healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             "map_city_search": true,
             "learned_routes": true
         },
-        "map_source": {
-            "enabled": true,
-            "provider": "openstreetmap-overpass",
-            "cache_dir": state.map_tiles.disk_dir().display().to_string()
-        }
+        "map_source": map_source
     }))
 }
 
@@ -363,34 +363,76 @@ async fn search_places(
     })
 }
 
+fn route_error_response(
+    status: StatusCode,
+    request_id: u64,
+    code: &str,
+    message: &str,
+    retryable: bool,
+) -> Response {
+    (
+        status,
+        Json(serde_json::json!({
+            "protocol_version": 1,
+            "request_id": request_id,
+            "error": {
+                "code": code,
+                "message": message,
+                "retryable": retryable,
+            }
+        })),
+    )
+        .into_response()
+}
+
 async fn route_options(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<RouteRequest>,
-) -> Result<Json<RouteOptionsEnvelope>, StatusCode> {
+) -> Response {
     if !payload.origin.is_valid() || !payload.destination.is_valid() {
-        return Err(StatusCode::BAD_REQUEST);
+        return route_error_response(
+            StatusCode::BAD_REQUEST,
+            payload.request_id,
+            "INVALID_REQUEST",
+            "origin and destination must be valid coordinates",
+            false,
+        );
     }
 
-    let routes = compute_intelligent_routes(&state, &payload)
-        .await
-        .map_err(|e| {
+    let routes = match compute_intelligent_routes(&state, &payload).await {
+        Ok(routes) => routes,
+        Err(e) => {
             error!("Route planning error: {}", e);
-            StatusCode::BAD_GATEWAY
-        })?;
+            return route_error_response(
+                StatusCode::BAD_GATEWAY,
+                payload.request_id,
+                "ROUTE_UPSTREAM_UNAVAILABLE",
+                "route calculation failed",
+                true,
+            );
+        }
+    };
 
-    Ok(Json(RouteOptionsEnvelope {
+    Json(RouteOptionsEnvelope {
         protocol_version: 1,
         request_id: payload.request_id,
         routes,
-    }))
+    })
+    .into_response()
 }
 
 async fn single_route(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<RouteRequest>,
-) -> Result<Json<RouteEnvelope>, StatusCode> {
+) -> Response {
     if !payload.origin.is_valid() || !payload.destination.is_valid() {
-        return Err(StatusCode::BAD_REQUEST);
+        return route_error_response(
+            StatusCode::BAD_REQUEST,
+            payload.request_id,
+            "INVALID_REQUEST",
+            "origin and destination must be valid coordinates",
+            false,
+        );
     }
 
     let is_reroute = payload.is_reroute.unwrap_or(false);
@@ -406,11 +448,12 @@ async fn single_route(
                 state.traffic_refresh_ttl
             };
             if let Some(cached) = state.active_route_cache.get_within_age(prev_id, Some(max_age)).await {
-                return Ok(Json(RouteEnvelope {
+                return Json(RouteEnvelope {
                     protocol_version: 1,
                     request_id: payload.request_id,
                     route: cached,
-                }));
+                })
+                .into_response();
             }
         }
     } else if let Some(ref prev_id) = payload.previous_route_id {
@@ -423,19 +466,35 @@ async fn single_route(
         }
     }
 
-    let routes = compute_intelligent_routes(&state, &payload)
-        .await
-        .map_err(|e| {
+    let routes = match compute_intelligent_routes(&state, &payload).await {
+        Ok(routes) => routes,
+        Err(e) => {
             error!("Single route planning error: {}", e);
-            StatusCode::BAD_GATEWAY
-        })?;
+            return route_error_response(
+                StatusCode::BAD_GATEWAY,
+                payload.request_id,
+                "ROUTE_UPSTREAM_UNAVAILABLE",
+                "route calculation failed",
+                true,
+            );
+        }
+    };
 
-    let primary = routes.into_iter().next().ok_or(StatusCode::NOT_FOUND)?;
-    Ok(Json(RouteEnvelope {
+    let Some(primary) = routes.into_iter().next() else {
+        return route_error_response(
+            StatusCode::NOT_FOUND,
+            payload.request_id,
+            "NO_ROUTE_FOUND",
+            "no route available",
+            false,
+        );
+    };
+    Json(RouteEnvelope {
         protocol_version: 1,
         request_id: payload.request_id,
         route: primary,
-    }))
+    })
+    .into_response()
 }
 
 async fn compute_intelligent_routes(
@@ -852,7 +911,15 @@ async fn get_map_tile(
     }
 
     match state.map_tiles.get_tile(&state.http_client, z, x, y).await {
-        Ok(tile_doc) => (StatusCode::OK, Json(tile_doc.as_ref().clone())).into_response(),
+        Ok(tile_bytes) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "application/json; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            tile_bytes,
+        )
+            .into_response(),
         Err(err) => map_error_response(err),
     }
 }
@@ -1246,6 +1313,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cache_evicts_least_recently_used_entry() {
+        let cache = TtlCache::new(8);
+        for i in 0..8 {
+            cache
+                .insert(format!("k{i}"), i, Duration::from_secs(60))
+                .await;
+        }
+        // Touch k0 so it becomes MRU while k1 remains LRU.
+        assert_eq!(cache.get("k0").await, Some(0));
+        cache.insert("k8".to_string(), 8, Duration::from_secs(60)).await;
+        assert_eq!(cache.get("k0").await, Some(0));
+        assert_eq!(cache.get("k1").await, None);
+        assert_eq!(cache.get("k8").await, Some(8));
+    }
+
+    #[tokio::test]
     async fn http_endpoints_record_and_serve_learned_routes() {
         let temp_dir = std::env::temp_dir().join(format!(
             "moto_http_test_{}",
@@ -1292,6 +1375,8 @@ mod tests {
         assert_eq!(health["capabilities"]["learned_routes"], true);
         assert_eq!(health["capabilities"]["surrounding_map"], true);
         assert_eq!(health["capabilities"]["map_city_search"], true);
+        assert_eq!(health["map_source"]["enabled"], true);
+        assert!(health["map_source"]["provider"].as_str().is_some());
 
         // Pre-seed a tile on disk and verify /v1/map/tiles/15/{x}/{y} serves & validates strictly
         std::fs::create_dir_all(&tiles_dir).unwrap();
@@ -1306,6 +1391,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(tile_ok.status(), StatusCode::OK);
+        assert!(tile_ok
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .contains("application/json"));
         let tile_bad_zoom = client
             .get(format!("{base}/v1/map/tiles/14/27044/12792"))
             .send()
@@ -1396,6 +1487,23 @@ mod tests {
         assert_eq!(refresh_resp.status(), StatusCode::OK);
         let refresh_json: serde_json::Value = refresh_resp.json().await.unwrap();
         assert_eq!(refresh_json["route"]["route_id"], route_id);
+
+        // Invalid route request returns structured JSON failure envelope
+        let bad_opts = client
+            .post(format!("{base}/v1/route-options"))
+            .json(&serde_json::json!({
+                "protocol_version": 1,
+                "request_id": 99,
+                "origin": { "longitude_deg": 999.0, "latitude_deg": 4.65 },
+                "destination": { "longitude_deg": -74.06, "latitude_deg": 4.65 }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_opts.status(), StatusCode::BAD_REQUEST);
+        let bad_json: serde_json::Value = bad_opts.json().await.unwrap();
+        assert_eq!(bad_json["error"]["code"], "INVALID_REQUEST");
+        assert_eq!(bad_json["request_id"], 99);
 
         server.abort();
         let _ = std::fs::remove_dir_all(&temp_dir);

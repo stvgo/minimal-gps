@@ -1,6 +1,6 @@
 > **Idioma / Language:** Español · [English](README.en.md)
 
-# MOTO GPS · Colombia & LATAM Edition
+# MOTO GPS
 
 ![MOTO GPS Navegador Circular para Moto](assets/brand/moto-gps-cover.png)
 

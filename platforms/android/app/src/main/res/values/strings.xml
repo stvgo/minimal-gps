@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">MOTO GPS</string>
-    <string name="media_listener_label">MOTO GPS Control Multimedia</string>
+    <string name="app_name">Minimal GPS</string>
+    <string name="media_listener_label">Minimal GPS Control Multimedia</string>
     <string name="notification_channel_navigation">Navegación en Moto</string>
     <string name="notification_channel_navigation_description">Sincronización de ubicación y ruta en pantalla AMOLED</string>
 </resources>

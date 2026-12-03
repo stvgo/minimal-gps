@@ -1,3 +1,4 @@
+mod auth;
 mod cache;
 mod geo;
 mod google_maps;
@@ -6,13 +7,17 @@ mod map_tiles;
 mod mapbox_fallback;
 mod models;
 mod route_intelligence;
+mod storage;
 
+use auth::{
+    auth_error_response, authenticate_user, optional_user_id, AuthService,
+};
 use axum::{
     body::Body,
     extract::{Path, Query, RawQuery, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, patch, post},
     Json, Router,
 };
 use cache::{places_cache_key, routes_cache_key, TtlCache};
@@ -23,20 +28,22 @@ use google_maps::GoogleMapsConfig;
 use llm_advisor::LlmConfig;
 use map_tiles::{MapServiceError, MapTileManager};
 use models::{
-    PlaceItem, PlacesQuery, PlacesResponse, Point, RecordTripRequest, RouteBundle, RouteEnvelope,
-    RouteOptionsEnvelope, RouteRequest, TrafficSegment,
+    CreateFavoriteRequest, FavoriteEnvelope, FavoritesListResponse, PlaceItem, PlacesQuery,
+    PlacesResponse, Point, RecordTripRequest, RouteBundle, RouteEnvelope, RouteOptionsEnvelope,
+    RouteRequest, TrafficSegment, UpdateFavoriteRequest,
 };
 use route_intelligence::{
     colombia_hour_from_ms, current_epoch_ms, synthesize_learned_route_bundle, RouteMemoryStore,
 };
+use storage::{AppStorage, StorageError};
 use std::{collections::HashMap, env, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 use tracing::{error, info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 #[derive(Clone)]
-struct AppState {
-    http_client: reqwest::Client,
+pub(crate) struct AppState {
+    pub(crate) http_client: reqwest::Client,
     google_cfg: Option<GoogleMapsConfig>,
     mapbox_token: String,
     llm_cfg: Option<LlmConfig>,
@@ -48,6 +55,8 @@ struct AppState {
     traffic_refresh_ttl: Duration,
     memory: Arc<RouteMemoryStore>,
     map_tiles: Arc<MapTileManager>,
+    pub(crate) storage: Arc<AppStorage>,
+    pub(crate) auth: AuthService,
 }
 
 impl AppState {
@@ -100,7 +109,24 @@ async fn main() {
         .or_else(|_| env::var("RAILWAY_VOLUME_MOUNT_PATH"))
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("data"));
-    let memory = Arc::new(RouteMemoryStore::load_or_new(data_dir.join("learned_routes.json")));
+    let database_url = env::var("DATABASE_URL").ok();
+    let storage = Arc::new(
+        AppStorage::open(database_url, data_dir.clone())
+            .await
+            .expect("failed to initialize persistent storage"),
+    );
+    let auth = AuthService::init(&storage)
+        .await
+        .expect("failed to initialize auth service");
+    if auth.google.is_some() {
+        info!("Google OAuth login enabled");
+    } else {
+        warn!("GOOGLE_OAUTH_CLIENT_ID / GOOGLE_OAUTH_CLIENT_SECRET not set; Google login disabled");
+    }
+    let memory = Arc::new(
+        RouteMemoryStore::load_with_storage(data_dir.join("learned_routes.json"), storage.clone())
+            .await,
+    );
     let map_tiles = Arc::new(MapTileManager::new(data_dir.join("map-tiles")));
 
     let route_cache_ttl_secs: u64 = env::var("MOTO_ROUTE_CACHE_TTL_SECS")
@@ -135,6 +161,8 @@ async fn main() {
         traffic_refresh_ttl: Duration::from_secs(traffic_refresh_ttl_secs),
         memory,
         map_tiles,
+        storage,
+        auth,
     });
 
     let app = build_router(state);
@@ -156,7 +184,7 @@ async fn main() {
         let app_clone = app.clone();
         match tokio::net::TcpListener::bind(addr).await {
             Ok(listener) => {
-                info!("MOTO GPS Rust Backend running on http://{}", addr);
+                info!("Minimal GPS Rust Backend running on http://{}", addr);
                 handles.push(tokio::spawn(async move {
                     let _ = axum::serve(listener, app_clone).await;
                 }));
@@ -178,6 +206,13 @@ fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(root_handler))
         .route("/healthz", get(healthz))
+        .route("/v1/auth/google/start", get(auth::google_auth_start))
+        .route("/v1/auth/google/callback", get(auth::google_auth_callback))
+        .route("/v1/auth/exchange", post(auth::exchange_auth_ticket))
+        .route("/v1/auth/me", get(auth::get_auth_me))
+        .route("/v1/auth/logout", post(auth::logout_auth))
+        .route("/v1/favorites", get(list_favorites).post(create_favorite))
+        .route("/v1/favorites/:id", patch(update_favorite).delete(delete_favorite))
         .route("/v1/places", get(search_places))
         .route("/v1/route-options", post(route_options))
         .route("/v1/routes", post(single_route))
@@ -185,6 +220,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/trips/learned", get(list_learned_trips))
         .route("/v1/map/tiles/:z/:x/:y", get(get_map_tile))
         .route("/v1/map/cities", get(search_map_cities))
+        .route("/minimal-gps.apk", get(serve_apk))
         .route("/moto-gps.apk", get(serve_apk))
         .route("/app-debug.apk", get(serve_apk))
         .layer(TraceLayer::new_for_http())
@@ -207,7 +243,7 @@ async fn root_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>MOTO GPS Gateway</title>
+    <title>Minimal GPS Gateway</title>
     <style>
         body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #0d1117; color: #c9d1d9; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; }}
         .card {{ background: #161b22; border: 1px solid #30363d; border-radius: 12px; padding: 32px; max-width: 560px; width: 90%; box-shadow: 0 8px 24px rgba(0,0,0,0.5); text-align: center; }}
@@ -221,7 +257,7 @@ async fn root_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 </head>
 <body>
     <div class="card">
-        <h1>MOTO GPS Gateway</h1>
+        <h1>Minimal GPS Gateway</h1>
         <div class="badge">● Online ({provider} · LLM: {llm_label})</div>
         <p>Motor inteligente con Google Maps, caché de cuota gratuita, rutas aprendidas ({trips} recorridos, {cells} celdas) y optimización por tráfico + vías principales.</p>
         <div class="endpoints">
@@ -233,9 +269,9 @@ async fn root_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             <div><strong>GET</strong> /v1/trips/learned - Ver rutas y atajos aprendidos</div>
             <div><strong>GET</strong> /v1/map/tiles/15/{{x}}/{{y}} - Bloques vectoriales OSM</div>
             <div><strong>GET</strong> /v1/map/cities - Búsqueda de ciudades offline</div>
-            <div><strong>GET</strong> /moto-gps.apk - Descarga del APK Android</div>
+            <div><strong>GET</strong> /minimal-gps.apk - Descarga del APK Android</div>
         </div>
-        <a class="btn" href="/moto-gps.apk">Descargar App Android (APK)</a>
+        <a class="btn" href="/minimal-gps.apk">Descargar App Android (APK)</a>
     </div>
 </body>
 </html>"#
@@ -273,6 +309,10 @@ async fn healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             "trips": trips_count,
             "corridor_cells": corridor_cells,
         },
+        "auth": {
+            "google_oauth_enabled": state.auth.google.is_some(),
+            "storage": state.storage.backend_name(),
+        },
         "capabilities": {
             "route_planning": ready,
             "route_traffic": ready,
@@ -280,7 +320,9 @@ async fn healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             "traffic_light_countdown": false,
             "surrounding_map": true,
             "map_city_search": true,
-            "learned_routes": true
+            "learned_routes": true,
+            "google_auth": state.auth.google.is_some(),
+            "favorites": true
         },
         "map_source": map_source
     }))
@@ -387,6 +429,7 @@ fn route_error_response(
 
 async fn route_options(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(payload): Json<RouteRequest>,
 ) -> Response {
     if !payload.origin.is_valid() || !payload.destination.is_valid() {
@@ -399,7 +442,8 @@ async fn route_options(
         );
     }
 
-    let routes = match compute_intelligent_routes(&state, &payload).await {
+    let user_id = optional_user_id(&state.auth, &headers);
+    let routes = match compute_intelligent_routes(&state, &payload, user_id.as_deref()).await {
         Ok(routes) => routes,
         Err(e) => {
             error!("Route planning error: {}", e);
@@ -423,6 +467,7 @@ async fn route_options(
 
 async fn single_route(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(payload): Json<RouteRequest>,
 ) -> Response {
     if !payload.origin.is_valid() || !payload.destination.is_valid() {
@@ -435,6 +480,7 @@ async fn single_route(
         );
     }
 
+    let user_id = optional_user_id(&state.auth, &headers);
     let is_reroute = payload.is_reroute.unwrap_or(false);
 
     // Protect free-tier quota during the 60s traffic refresh cycle:
@@ -466,7 +512,7 @@ async fn single_route(
         }
     }
 
-    let routes = match compute_intelligent_routes(&state, &payload).await {
+    let routes = match compute_intelligent_routes(&state, &payload, user_id.as_deref()).await {
         Ok(routes) => routes,
         Err(e) => {
             error!("Single route planning error: {}", e);
@@ -500,6 +546,7 @@ async fn single_route(
 async fn compute_intelligent_routes(
     state: &AppState,
     req: &RouteRequest,
+    user_id: Option<&str>,
 ) -> Result<Vec<RouteBundle>, String> {
     let provider_tag = state.active_provider_name();
 
@@ -544,7 +591,7 @@ async fn compute_intelligent_routes(
     let hour_co = colombia_hour_from_ms(current_epoch_ms());
     let (mut matched_shortcuts, candidate_summaries) = state
         .memory
-        .find_matching_shortcuts(&req.origin, &req.destination, hour_co)
+        .find_matching_shortcuts(&req.origin, &req.destination, hour_co, user_id)
         .await;
 
     let llm_selected_ids = if let Some(ref llm_cfg) = state.llm_cfg {
@@ -786,11 +833,14 @@ fn via_signature(waypoints: &[Point]) -> String {
 
 async fn record_trip(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(mut payload): Json<RecordTripRequest>,
 ) -> Result<impl IntoResponse, StatusCode> {
     if !payload.origin.is_valid() || !payload.destination.is_valid() {
         return Err(StatusCode::BAD_REQUEST);
     }
+
+    let user_id = optional_user_id(&state.auth, &headers);
 
     // If the mobile client only sent `recommended_route_id` without repeating the full
     // polyline over the network, hydrate `recommended_polyline` from `active_route_cache`!
@@ -807,7 +857,7 @@ async fn record_trip(
 
     let (response, stored_trip) = state
         .memory
-        .record_trip(&payload)
+        .record_trip(&payload, user_id.as_deref())
         .await
         .map_err(|_| StatusCode::BAD_REQUEST)?;
 
@@ -836,14 +886,108 @@ async fn record_trip(
     Ok(Json(response))
 }
 
-async fn list_learned_trips(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let data = state.memory.snapshot().await;
+async fn list_learned_trips(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let user_id = optional_user_id(&state.auth, &headers);
+    let trips = state.memory.trips_for_user(user_id.as_deref()).await;
+    let (_, corridor_cells_count) = state.memory.stats().await;
     Json(serde_json::json!({
         "status": "ok",
-        "trips_count": data.trips.len(),
-        "corridor_cells_count": data.corridors.len(),
-        "trips": data.trips,
+        "trips_count": trips.len(),
+        "corridor_cells_count": corridor_cells_count,
+        "trips": trips,
     }))
+}
+
+fn storage_error_response(err: StorageError) -> Response {
+    let status = match err {
+        StorageError::InvalidInput(_) => StatusCode::BAD_REQUEST,
+        StorageError::NotFound(_) => StatusCode::NOT_FOUND,
+        StorageError::LimitExceeded(_) => StatusCode::BAD_REQUEST,
+        StorageError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    auth_error_response(status, err.code(), err.message())
+}
+
+async fn list_favorites(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    let (user, _) = match authenticate_user(&state.auth, &state.storage, &headers).await {
+        Ok(res) => res,
+        Err(resp) => return resp,
+    };
+    match state.storage.list_favorites(&user.id).await {
+        Ok(favorites) => Json(FavoritesListResponse {
+            protocol_version: 1,
+            favorites,
+        })
+        .into_response(),
+        Err(err) => storage_error_response(err),
+    }
+}
+
+async fn create_favorite(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<CreateFavoriteRequest>,
+) -> Response {
+    let (user, _) = match authenticate_user(&state.auth, &state.storage, &headers).await {
+        Ok(res) => res,
+        Err(resp) => return resp,
+    };
+    match state.storage.create_favorite(&user.id, payload).await {
+        Ok((favorite, created)) => (
+            if created { StatusCode::CREATED } else { StatusCode::OK },
+            Json(FavoriteEnvelope {
+                protocol_version: 1,
+                favorite,
+            }),
+        )
+            .into_response(),
+        Err(err) => storage_error_response(err),
+    }
+}
+
+async fn update_favorite(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(payload): Json<UpdateFavoriteRequest>,
+) -> Response {
+    let (user, _) = match authenticate_user(&state.auth, &state.storage, &headers).await {
+        Ok(res) => res,
+        Err(resp) => return resp,
+    };
+    match state.storage.update_favorite(&user.id, &id, payload).await {
+        Ok(favorite) => Json(FavoriteEnvelope {
+            protocol_version: 1,
+            favorite,
+        })
+        .into_response(),
+        Err(err) => storage_error_response(err),
+    }
+}
+
+async fn delete_favorite(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let (user, _) = match authenticate_user(&state.auth, &state.storage, &headers).await {
+        Ok(res) => res,
+        Err(resp) => return resp,
+    };
+    match state.storage.delete_favorite(&user.id, &id).await {
+        Ok(()) => Json(serde_json::json!({
+            "protocol_version": 1,
+            "status": "ok"
+        }))
+        .into_response(),
+        Err(err) => storage_error_response(err),
+    }
 }
 
 async fn serve_apk(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -869,7 +1013,7 @@ async fn serve_apk(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     );
     headers.insert(
         header::CONTENT_DISPOSITION,
-        HeaderValue::from_static("attachment; filename=\"moto-gps.apk\""),
+        HeaderValue::from_static("attachment; filename=\"minimal-gps.apk\""),
     );
     headers.insert(
         header::CONTENT_LENGTH,
@@ -1207,7 +1351,7 @@ mod tests {
             points: ridden_points,
         };
 
-        let (resp, _trip) = store.record_trip(&req).await.unwrap();
+        let (resp, _trip) = store.record_trip(&req, None).await.unwrap();
         assert!(resp.learned_shortcut_extracted);
         assert!(resp.corridor_cells_updated > 0);
 
@@ -1217,6 +1361,7 @@ mod tests {
                 &Point::new(-74.081, 4.6505),
                 &Point::new(-74.059, 4.6502),
                 colombia_hour_from_ms(211_000),
+                None,
             )
             .await;
         assert!(!matches.is_empty());
@@ -1274,6 +1419,7 @@ mod tests {
                 &Point::new(-74.0752, 4.6548),
                 &Point::new(-74.0605, 4.6503),
                 colombia_hour_from_ms(211_000),
+                None,
             )
             .await;
         assert!(!sub_matches.is_empty());
@@ -1338,6 +1484,8 @@ mod tests {
         let tiles_dir = temp_dir.join("tiles");
         let _ = std::fs::remove_dir_all(&temp_dir);
 
+        let storage = Arc::new(AppStorage::open(None, temp_dir.clone()).await.unwrap());
+        let auth = AuthService::init(&storage).await.unwrap();
         let state = Arc::new(AppState {
             http_client: reqwest::Client::new(),
             google_cfg: None,
@@ -1351,6 +1499,8 @@ mod tests {
             traffic_refresh_ttl: Duration::from_secs(300),
             memory: Arc::new(RouteMemoryStore::load_or_new(temp_path.clone())),
             map_tiles: Arc::new(MapTileManager::new(tiles_dir.clone())),
+            storage,
+            auth,
         });
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1558,5 +1708,433 @@ mod tests {
         assert_eq!(anchored.traffic.len(), 2);
         assert_eq!(anchored.traffic[0].start_offset_m, 0.0);
         assert!(anchored.route_id.starts_with("gm-abc-"));
+    }
+
+    #[tokio::test]
+    async fn google_oauth_flow_favorites_crud_and_user_isolation() {
+        use crate::auth::{s256_challenge, GoogleOAuthConfig, TokenSigner};
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "moto_auth_fav_test_{}",
+            current_epoch_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        // Mock Google OAuth server (token + tokeninfo + userinfo)
+        let mock_google = Router::new()
+            .route(
+                "/token",
+                post(|axum::Form(form): axum::Form<HashMap<String, String>>| async move {
+                    let code = form.get("code").map(String::as_str).unwrap_or("");
+                    let id_token = match code {
+                        "code-alice" => "idtok-alice",
+                        "code-bob" => "idtok-bob",
+                        _ => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({}))),
+                    };
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "access_token": format!("acc-{code}"),
+                            "id_token": id_token,
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/tokeninfo",
+                get(|Query(q): Query<HashMap<String, String>>| async move {
+                    let tok = q.get("id_token").map(String::as_str).unwrap_or("");
+                    match tok {
+                        "idtok-alice" => (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "sub": "google-sub-alice",
+                                "aud": "test-client-id",
+                                "email": "alice@gmail.com",
+                                "email_verified": "true",
+                                "name": "Alice Rider",
+                                "picture": "https://example.com/alice.png"
+                            })),
+                        ),
+                        "idtok-bob" => (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "sub": "google-sub-bob",
+                                "aud": "test-client-id",
+                                "email": "bob@gmail.com",
+                                "email_verified": true,
+                                "name": "Bob Rider"
+                            })),
+                        ),
+                        _ => (StatusCode::BAD_REQUEST, Json(serde_json::json!({}))),
+                    }
+                }),
+            );
+        let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let mock_server = tokio::spawn(async move {
+            let _ = axum::serve(mock_listener, mock_google).await;
+        });
+
+        let storage = Arc::new(AppStorage::open(None, temp_dir.clone()).await.unwrap());
+        let secret = storage.get_or_init_auth_secret().await.unwrap();
+        let auth = AuthService {
+            google: Some(GoogleOAuthConfig {
+                client_id: "test-client-id".to_string(),
+                client_secret: "test-client-secret".to_string(),
+                redirect_uri: Some("http://localhost/v1/auth/google/callback".to_string()),
+                allowed_emails: Default::default(),
+                auth_endpoint: "https://accounts.google.com/o/oauth2/v2/auth".to_string(),
+                token_endpoint: format!("http://{mock_addr}/token"),
+                tokeninfo_endpoint: format!("http://{mock_addr}/tokeninfo"),
+                userinfo_endpoint: format!("http://{mock_addr}/userinfo"),
+            }),
+            signer: TokenSigner::new(&secret),
+            pending_states: Arc::new(TtlCache::new(32)),
+            pending_tickets: Arc::new(TtlCache::new(32)),
+        };
+
+        let state = Arc::new(AppState {
+            http_client: reqwest::Client::new(),
+            google_cfg: None,
+            mapbox_token: String::new(),
+            llm_cfg: None,
+            apk_path: PathBuf::from("nonexistent.apk"),
+            places_cache: Arc::new(TtlCache::new(16)),
+            routes_cache: Arc::new(TtlCache::new(16)),
+            active_route_cache: Arc::new(TtlCache::new(16)),
+            route_cache_ttl: Duration::from_secs(300),
+            traffic_refresh_ttl: Duration::from_secs(300),
+            memory: Arc::new(RouteMemoryStore::load_or_new(temp_dir.join("learned.json"))),
+            map_tiles: Arc::new(MapTileManager::new(temp_dir.join("tiles"))),
+            storage: storage.clone(),
+            auth,
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = build_router(state);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let base = format!("http://{addr}");
+        let no_redirect = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        // 1. Unauthenticated /v1/favorites must be rejected
+        let unauth = no_redirect.get(format!("{base}/v1/favorites")).send().await.unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Helper to execute full OAuth PKCE start -> callback -> exchange
+        async fn login_as(
+            client: &reqwest::Client,
+            base: &str,
+            code: &str,
+            verifier: &str,
+            platform: &str,
+        ) -> (String, String) {
+            let challenge = s256_challenge(verifier);
+            let start_resp = client
+                .get(format!(
+                    "{base}/v1/auth/google/start?app_redirect=motogps://auth/callback&code_challenge={challenge}&code_challenge_method=S256&platform={platform}"
+                ))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(start_resp.status(), StatusCode::TEMPORARY_REDIRECT);
+            let loc = start_resp.headers().get(header::LOCATION).unwrap().to_str().unwrap();
+            let parsed_google = url::Url::parse(loc).unwrap();
+            let oauth_state = parsed_google
+                .query_pairs()
+                .find(|(k, _)| k == "state")
+                .unwrap()
+                .1
+                .to_string();
+
+            let cb_resp = client
+                .get(format!(
+                    "{base}/v1/auth/google/callback?state={oauth_state}&code={code}"
+                ))
+                .send()
+                .await
+                .unwrap();
+
+            let ticket = if platform == "android" {
+                assert_eq!(cb_resp.status(), StatusCode::OK);
+                let html = cb_resp.text().await.unwrap();
+                let marker = "motogps://auth/callback?ticket=";
+                let start = html.find(marker).unwrap() + marker.len();
+                let end = html[start..].find('"').unwrap() + start;
+                html[start..end].to_string()
+            } else {
+                assert_eq!(cb_resp.status(), StatusCode::TEMPORARY_REDIRECT);
+                let cb_loc = cb_resp.headers().get(header::LOCATION).unwrap().to_str().unwrap();
+                cb_loc.split("ticket=").nth(1).unwrap().to_string()
+            };
+
+            let ex_resp = client
+                .post(format!("{base}/v1/auth/exchange"))
+                .json(&serde_json::json!({
+                    "ticket": ticket,
+                    "code_verifier": verifier,
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(ex_resp.status(), StatusCode::OK);
+            let ex_json: serde_json::Value = ex_resp.json().await.unwrap();
+            (
+                ex_json["access_token"].as_str().unwrap().to_string(),
+                ex_json["user"]["id"].as_str().unwrap().to_string(),
+            )
+        }
+
+        let alice_verifier = "alice_pkce_verifier_string_with_sufficient_length_123456";
+        let bob_verifier = "bob_pkce_verifier_string_with_sufficient_length_12345678";
+        let (alice_token, alice_id) = login_as(&no_redirect, &base, "code-alice", alice_verifier, "ios").await;
+        let (bob_token, bob_id) = login_as(&no_redirect, &base, "code-bob", bob_verifier, "android").await;
+        assert_ne!(alice_id, bob_id);
+
+        // 3. Verify /v1/auth/me returns Alice's profile
+        let me_resp = no_redirect
+            .get(format!("{base}/v1/auth/me"))
+            .bearer_auth(&alice_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(me_resp.status(), StatusCode::OK);
+        let me_json: serde_json::Value = me_resp.json().await.unwrap();
+        assert_eq!(me_json["user"]["email"], "alice@gmail.com");
+
+        // 4. Alice creates favorite, updates it, Bob cannot see or delete it
+        let create_resp = no_redirect
+            .post(format!("{base}/v1/favorites"))
+            .bearer_auth(&alice_token)
+            .json(&serde_json::json!({
+                "label": "Casa",
+                "icon": "home",
+                "place_id": "ChIJHome1",
+                "place_name": "Calle 85 # 11-20",
+                "address": "Calle 85 # 11-20, Bogotá",
+                "city": "Bogotá",
+                "location": { "coordinate_system": "WGS84", "longitude_deg": -74.0528, "latitude_deg": 4.6667 }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let created_json: serde_json::Value = create_resp.json().await.unwrap();
+        let fav_id = created_json["favorite"]["id"].as_str().unwrap().to_string();
+
+        // Bob's list must be empty; Bob deleting Alice's favorite must 404
+        let bob_list: serde_json::Value = no_redirect
+            .get(format!("{base}/v1/favorites"))
+            .bearer_auth(&bob_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(bob_list["favorites"].as_array().unwrap().len(), 0);
+
+        let bob_del = no_redirect
+            .delete(format!("{base}/v1/favorites/{fav_id}"))
+            .bearer_auth(&bob_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bob_del.status(), StatusCode::NOT_FOUND);
+
+        // Alice updates label and reads back
+        let patch_resp = no_redirect
+            .patch(format!("{base}/v1/favorites/{fav_id}"))
+            .bearer_auth(&alice_token)
+            .json(&serde_json::json!({ "label": "Apartamento", "icon": "heart" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(patch_resp.status(), StatusCode::OK);
+        let patch_json: serde_json::Value = patch_resp.json().await.unwrap();
+        assert_eq!(patch_json["favorite"]["label"], "Apartamento");
+        assert_eq!(patch_json["favorite"]["icon"], "heart");
+
+        // Re-login as Alice returns SAME user id and persists favorites even across reinstall
+        let (alice_token_2, alice_id_2) =
+            login_as(&no_redirect, &base, "code-alice", "alice_reinstalled_verifier_with_enough_length_9876", "ios").await;
+        assert_eq!(alice_id, alice_id_2);
+        let alice_list: serde_json::Value = no_redirect
+            .get(format!("{base}/v1/favorites"))
+            .bearer_auth(&alice_token_2)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(alice_list["favorites"].as_array().unwrap().len(), 1);
+        assert_eq!(alice_list["favorites"][0]["label"], "Apartamento");
+
+        // User-scoped learned trips: Alice records a trip, Bob doesn't see it
+        let trip_body = serde_json::json!({
+            "origin": { "coordinate_system": "WGS84", "longitude_deg": -74.080, "latitude_deg": 4.650 },
+            "destination": { "coordinate_system": "WGS84", "longitude_deg": -74.060, "latitude_deg": 4.650 },
+            "destination_name": "Casa Alice",
+            "actual_duration_s": 240,
+            "deviated": true,
+            "points": [
+                { "longitude_deg": -74.080, "latitude_deg": 4.650, "speed_mps": 11.0, "timestamp_ms": 1000 },
+                { "longitude_deg": -74.075, "latitude_deg": 4.654, "speed_mps": 13.0, "timestamp_ms": 45000 },
+                { "longitude_deg": -74.068, "latitude_deg": 4.655, "speed_mps": 14.0, "timestamp_ms": 95000 },
+                { "longitude_deg": -74.060, "latitude_deg": 4.650, "speed_mps": 12.0, "timestamp_ms": 150000 }
+            ]
+        });
+        assert_eq!(
+            no_redirect
+                .post(format!("{base}/v1/trips/record"))
+                .bearer_auth(&alice_token_2)
+                .json(&trip_body)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let alice_trips: serde_json::Value = no_redirect
+            .get(format!("{base}/v1/trips/learned"))
+            .bearer_auth(&alice_token_2)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(alice_trips["trips_count"], 1);
+        let bob_trips: serde_json::Value = no_redirect
+            .get(format!("{base}/v1/trips/learned"))
+            .bearer_auth(&bob_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(bob_trips["trips_count"], 0);
+
+        // Delete Alice's favorite
+        assert_eq!(
+            no_redirect
+                .delete(format!("{base}/v1/favorites/{fav_id}"))
+                .bearer_auth(&alice_token_2)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        server.abort();
+        mock_server.abort();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn token_signer_and_storage_validation_guards() {
+        use crate::auth::TokenSigner;
+
+        let signer = TokenSigner::new(b"0123456789abcdef0123456789abcdef");
+        let (tok, _) = signer.sign_user("usr_123").unwrap();
+        assert_eq!(signer.verify(&tok).unwrap().sub, "usr_123");
+
+        // Tamper last character
+        let mut bad_tok = tok.clone();
+        bad_tok.pop();
+        bad_tok.push(if tok.ends_with('A') { 'B' } else { 'A' });
+        assert!(signer.verify(&bad_tok).is_none());
+
+        // Different key fails
+        let other = TokenSigner::new(b"fedcba9876543210fedcba9876543210");
+        assert!(other.verify(&tok).is_none());
+
+        // Storage validation + idempotent place_id upsert
+        let temp_dir = std::env::temp_dir().join(format!(
+            "moto_storage_val_test_{}",
+            current_epoch_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let storage = AppStorage::open(None, temp_dir.clone()).await.unwrap();
+        let user = storage
+            .upsert_google_user("sub_1", "Rider@Gmail.com", "Stiven", None)
+            .await
+            .unwrap();
+        assert_eq!(user.email, "rider@gmail.com");
+
+        let bad_label = storage
+            .create_favorite(
+                &user.id,
+                CreateFavoriteRequest {
+                    label: "   ".to_string(),
+                    icon: None,
+                    place_id: None,
+                    place_name: "Lugar".to_string(),
+                    address: None,
+                    city: None,
+                    district: None,
+                    display_area: None,
+                    location: Point::new(-74.05, 4.66),
+                    sort_order: None,
+                },
+            )
+            .await;
+        assert!(matches!(bad_label, Err(StorageError::InvalidInput(_))));
+
+        let (fav1, created1) = storage
+            .create_favorite(
+                &user.id,
+                CreateFavoriteRequest {
+                    label: "Casa".to_string(),
+                    icon: Some("home".to_string()),
+                    place_id: Some("place_home".to_string()),
+                    place_name: "Calle 80".to_string(),
+                    address: Some("Calle 80 #10".to_string()),
+                    city: Some("Bogotá".to_string()),
+                    district: None,
+                    display_area: None,
+                    location: Point::new(-74.05, 4.66),
+                    sort_order: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(created1);
+
+        // Upsert same place_id updates instead of duplicating
+        let (fav2, created2) = storage
+            .create_favorite(
+                &user.id,
+                CreateFavoriteRequest {
+                    label: "Mi Casa".to_string(),
+                    icon: Some("heart".to_string()),
+                    place_id: Some("place_home".to_string()),
+                    place_name: "Calle 80".to_string(),
+                    address: None,
+                    city: None,
+                    district: None,
+                    display_area: None,
+                    location: Point::new(-74.05, 4.66),
+                    sort_order: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!created2);
+        assert_eq!(fav1.id, fav2.id);
+        assert_eq!(fav2.label, "Mi Casa");
+        assert_eq!(storage.list_favorites(&user.id).await.unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

@@ -167,14 +167,14 @@ export function createGateway({
       return;
     }
 
-    if ((request.method === "GET" || request.method === "HEAD") && (requestUrl.pathname === "/moto-gps.apk" || requestUrl.pathname === "/app-debug.apk")) {
+    if ((request.method === "GET" || request.method === "HEAD") && (requestUrl.pathname === "/minimal-gps.apk" || requestUrl.pathname === "/moto-gps.apk" || requestUrl.pathname === "/app-debug.apk")) {
       const apkPath = fileURLToPath(new URL("../app-debug.apk", import.meta.url));
       if (existsSync(apkPath)) {
         const stat = statSync(apkPath);
         response.writeHead(200, {
           "Content-Type": "application/vnd.android.package-archive",
           "Content-Length": stat.size,
-          "Content-Disposition": 'attachment; filename="moto-gps.apk"',
+          "Content-Disposition": 'attachment; filename="minimal-gps.apk"',
         });
         if (request.method === "HEAD") {
           response.end();

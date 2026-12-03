@@ -1,7 +1,7 @@
 import Foundation
 import MotoNavigationCore
 import XCTest
-@testable import MOTO_GPS
+@testable import Minimal_GPS
 
 @MainActor
 final class MapTilePlannerTests: XCTestCase {

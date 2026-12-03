@@ -8,11 +8,11 @@
 
 > English edition of the Chinese document. The Chinese file is authoritative if the two differ.
 
-# MOTO GPS · Waveshare Edition
+# Minimal GPS · Waveshare Edition
 
 [Glimpse website](https://maler.top/) · [2026-09-16 update](docs/UPDATES_2026-09-16.en.md) · [Web debugging entry](https://maler.top/moto-gps/ride.html)
 
-![MOTO GPS round-display motorcycle navigation terminal](assets/brand/moto-gps-cover.png)
+![Minimal GPS round-display motorcycle navigation terminal](assets/brand/minimal-gps-cover.png)
 
 **Want to build the Waveshare edition yourself? Start with the [buying, firmware flashing and iPhone installation guide](docs/WAVESHARE_DIY_GUIDE.en.md).**
 

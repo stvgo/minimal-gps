@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <rect width="1024" height="1024" fill="#000000"/>
+  <path d="M142 159h740v28H142zm0 678h740v28H142z" fill="#FFFFFF"/>
+  <text x="512" y="455" text-anchor="middle" fill="#FFFFFF"
+        font-family="Montserrat, Arial Black, Helvetica Neue, sans-serif" font-size="162"
+        font-weight="900" letter-spacing="4">MINIMAL</text>
+  <text x="415" y="750" text-anchor="middle" fill="#FFFFFF"
+        font-family="Montserrat, Arial Black, Helvetica Neue, sans-serif" font-size="230"
+        font-weight="900" letter-spacing="-6">GPS</text>
+  <path d="M718 574h78l86 86-86 86h-78l86-86z" fill="#FFFFFF"/>
+</svg>

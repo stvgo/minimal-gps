@@ -1,7 +1,7 @@
 import Foundation
 import SQLite3
 import XCTest
-@testable import MOTO_GPS
+@testable import Minimal_GPS
 
 @MainActor
 final class OfflineMapSceneTests: XCTestCase {

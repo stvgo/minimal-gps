@@ -24,9 +24,12 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.AccountCircle
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DirectionsCar
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.LocationOn
@@ -36,15 +39,19 @@ import androidx.compose.material.icons.filled.Place
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.automirrored.outlined.BluetoothSearching
+import androidx.compose.material.icons.automirrored.outlined.Logout
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Map
 import androidx.compose.material.icons.outlined.PlayCircle
 import androidx.compose.material.icons.outlined.PrivacyTip
+import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.material.icons.outlined.TravelExplore
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -61,6 +68,10 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -76,6 +87,7 @@ import androidx.compose.ui.unit.dp
 import top.maler.motogps.app.AppModel
 import top.maler.motogps.ble.BleDeviceSnapshot
 import top.maler.motogps.location.SearchLocationStatus
+import top.maler.motogps.model.FavoriteAddress
 import top.maler.motogps.model.PlaceSearchResult
 import top.maler.motogps.nav.JinanDemoFixture
 import top.maler.motogps.nav.RoutePreviewCandidate
@@ -89,6 +101,7 @@ class ScreenActions(
     val openDataUse: () -> Unit,
     val openAppSettings: () -> Unit,
     val requestLocation: () -> Unit,
+    val startGoogleLogin: () -> Unit = {},
 )
 
 // ------------------------------------------------------------- home
@@ -97,11 +110,53 @@ class ScreenActions(
 @Composable
 fun HomeScreen(model: AppModel, actions: ScreenActions, searchFocus: FocusRequester) {
     val focusManager = LocalFocusManager.current
+    var showAddFavoritePicker by remember { mutableStateOf(false) }
+    var editingFavorite by remember { mutableStateOf<FavoriteAddress?>(null) }
+    var placeToFavorite by remember { mutableStateOf<PlaceSearchResult?>(null) }
+    var confirmSignOut by remember { mutableStateOf(false) }
+
+    if (showAddFavoritePicker) {
+        AddFavoritePickerDialog(
+            model = model,
+            onDismiss = { showAddFavoritePicker = false },
+            onPlacePicked = { picked ->
+                showAddFavoritePicker = false
+                placeToFavorite = picked
+            },
+        )
+    }
+    if (editingFavorite != null || placeToFavorite != null) {
+        SaveFavoriteDialog(
+            model = model,
+            place = placeToFavorite,
+            existing = editingFavorite,
+            onDismiss = {
+                editingFavorite = null
+                placeToFavorite = null
+            },
+        )
+    }
+    if (confirmSignOut) {
+        AlertDialog(
+            onDismissRequest = { confirmSignOut = false },
+            title = { Text("Cerrar sesión") },
+            text = { Text("Tus direcciones favoritas seguirán guardadas en tu cuenta para cuando vuelvas a iniciar sesión.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmSignOut = false
+                    model.signOut()
+                }) { Text("Cerrar sesión", color = MotoColors.Red) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmSignOut = false }) { Text("Cancelar") }
+            },
+        )
+    }
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
-                title = { Text("MOTO GPS", fontWeight = FontWeight.SemiBold) },
+                title = { Text("Minimal GPS", fontWeight = FontWeight.SemiBold) },
                 navigationIcon = {
                     IconButton(onClick = actions.openGateway, modifier = Modifier.testTag("gateway-settings-toolbar")) {
                         Icon(Icons.Default.Settings, contentDescription = "Ajustes de Gateway")
@@ -179,6 +234,111 @@ fun HomeScreen(model: AppModel, actions: ScreenActions, searchFocus: FocusReques
                     }
                 }
             } else {
+                section(
+                    "favorites",
+                    header = "Direcciones favoritas",
+                    headerAction = if (model.isSignedIn) {
+                        {
+                            TextButton(
+                                onClick = { showAddFavoritePicker = true },
+                                modifier = Modifier.testTag("add-favorite-button"),
+                            ) { Text("+ Agregar") }
+                        }
+                    } else null,
+                    footer = model.favoritesFailure,
+                ) {
+                    when {
+                        !model.isSignedIn -> {
+                            Column(
+                                Modifier.fillMaxWidth().padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    Icon(
+                                        Icons.Default.Star,
+                                        contentDescription = null,
+                                        tint = Color(0xFFFFB300),
+                                        modifier = Modifier.size(28.dp),
+                                    )
+                                    Column(Modifier.weight(1f)) {
+                                        Text("Guarda tus direcciones favoritas", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                        Text(
+                                            "Inicia sesión con Google para conservar Casa, Trabajo y destinos en la nube aunque reinstales la app.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                                model.authFailure?.let { msg ->
+                                    Text(msg, style = MaterialTheme.typography.bodySmall, color = MotoColors.Red)
+                                }
+                                Button(
+                                    onClick = actions.startGoogleLogin,
+                                    enabled = !model.isAuthenticating && model.isGatewayConfigured,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.fillMaxWidth().testTag("google-login-button"),
+                                ) {
+                                    if (model.isAuthenticating) {
+                                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White)
+                                        Spacer(Modifier.width(8.dp))
+                                        Text("Conectando con Google…")
+                                    } else {
+                                        Text("Continuar con Google")
+                                    }
+                                }
+                            }
+                        }
+
+                        model.isLoadingFavorites && model.favoriteAddresses.isEmpty() -> Row(
+                            Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                            Text("Cargando favoritas…", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+
+                        model.favoriteAddresses.isEmpty() -> EmptyState(
+                            Icons.Outlined.StarOutline,
+                            "Sin direcciones favoritas",
+                            "Toca + Agregar o guarda cualquier destino con ★ desde la vista de ruta.",
+                        )
+
+                        else -> model.favoriteAddresses.forEachIndexed { index, fav ->
+                            if (index > 0) SectionDivider()
+                            ActionRow(
+                                title = fav.label,
+                                icon = favoriteIcon(fav.icon),
+                                iconTint = favoriteIconTint(fav.icon),
+                                subtitle = listOf(fav.placeName.takeIf { it != fav.label }, fav.displayArea.ifEmpty { fav.address })
+                                    .filter { !it.isNullOrEmpty() }
+                                    .joinToString(" · ")
+                                    .ifEmpty { "Ver ruta" },
+                                showChevron = false,
+                                trailing = {
+                                    IconButton(
+                                        onClick = { editingFavorite = fav },
+                                        modifier = Modifier.testTag("edit-favorite-$index"),
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Edit,
+                                            contentDescription = "Editar ${fav.label}",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                },
+                                onClick = {
+                                    focusManager.clearFocus()
+                                    model.selectFavorite(fav)
+                                },
+                            )
+                        }
+                    }
+                }
                 if (model.recentPlaces.isEmpty()) {
                     item(key = "empty") {
                         EmptyState(Icons.Outlined.Map, "Elige tu destino", "Busca cualquier lugar o dirección y sal a rodar.")
@@ -219,7 +379,36 @@ fun HomeScreen(model: AppModel, actions: ScreenActions, searchFocus: FocusReques
                         },
                     )
                 }
-                section("settings") {
+                section("settings", header = "Cuenta y ajustes") {
+                    if (model.isSignedIn && model.currentUser != null) {
+                        val user = model.currentUser!!
+                        ActionRow(
+                            title = user.name,
+                            icon = Icons.Default.AccountCircle,
+                            subtitle = user.email,
+                            showChevron = false,
+                            trailing = {
+                                IconButton(onClick = { confirmSignOut = true }) {
+                                    Icon(
+                                        Icons.AutoMirrored.Outlined.Logout,
+                                        contentDescription = "Cerrar sesión",
+                                        tint = MotoColors.Red,
+                                    )
+                                }
+                            },
+                            onClick = { confirmSignOut = true },
+                        )
+                    } else {
+                        ActionRow(
+                            title = if (model.isAuthenticating) "Conectando con Google…" else "Iniciar sesión con Google",
+                            icon = Icons.Default.AccountCircle,
+                            subtitle = "Sincroniza tus direcciones favoritas y rutas aprendidas",
+                            enabled = !model.isAuthenticating && model.isGatewayConfigured,
+                            showChevron = false,
+                            onClick = actions.startGoogleLogin,
+                        )
+                    }
+                    SectionDivider()
                     ActionRow("Ajustes de Gateway", Icons.Outlined.Language, onClick = actions.openGateway)
                     SectionDivider()
                     ActionRow("Privacidad y datos", Icons.Outlined.PrivacyTip, onClick = actions.openDataUse)
@@ -288,6 +477,29 @@ fun placeSubtitle(place: PlaceSearchResult): String {
 @Composable
 fun RoutePreviewScreen(model: AppModel, actions: ScreenActions, onChangeDestination: () -> Unit) {
     val place = model.selectedPlace ?: return
+    val existingFavorite = model.favoriteMatching(place)
+    var showFavoriteDialog by remember { mutableStateOf(false) }
+    var showSignInPrompt by remember { mutableStateOf(false) }
+
+    if (showFavoriteDialog) {
+        SaveFavoriteDialog(
+            model = model,
+            place = place,
+            existing = existingFavorite,
+            onDismiss = { showFavoriteDialog = false },
+        )
+    }
+    if (showSignInPrompt) {
+        SignInRequiredForFavoritesDialog(
+            isAuthenticating = model.isAuthenticating,
+            onSignIn = {
+                showSignInPrompt = false
+                actions.startGoogleLogin()
+            },
+            onDismiss = { showSignInPrompt = false },
+        )
+    }
+
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
@@ -308,7 +520,31 @@ fun RoutePreviewScreen(model: AppModel, actions: ScreenActions, onChangeDestinat
     ) { padding ->
         LazyColumn(Modifier.fillMaxSize(), contentPadding = padding) {
             section("destination", header = "Desde mi ubicación actual") {
-                ActionRow(place.name, Icons.Default.LocationOn, iconTint = MotoColors.Red, subtitle = placeSubtitle(place), showChevron = false)
+                ActionRow(
+                    title = existingFavorite?.label ?: place.name,
+                    icon = Icons.Default.LocationOn,
+                    iconTint = MotoColors.Red,
+                    subtitle = placeSubtitle(place),
+                    showChevron = false,
+                    trailing = {
+                        IconButton(
+                            onClick = {
+                                if (model.isSignedIn) {
+                                    showFavoriteDialog = true
+                                } else {
+                                    showSignInPrompt = true
+                                }
+                            },
+                            modifier = Modifier.testTag("toggle-favorite-button"),
+                        ) {
+                            Icon(
+                                if (existingFavorite != null) Icons.Default.Star else Icons.Outlined.StarOutline,
+                                contentDescription = if (existingFavorite != null) "Editar favorita" else "Guardar en favoritas",
+                                tint = if (existingFavorite != null) Color(0xFFFFB300) else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    },
+                )
             }
             when {
                 model.isPlanningRoutePreview -> section("loading") {

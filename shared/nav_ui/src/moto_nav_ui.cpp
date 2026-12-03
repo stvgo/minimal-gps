@@ -1177,7 +1177,7 @@ void set_layer_opacity(void *object, int32_t opacity) {
 
 void apply_lifecycle_content(LifecycleVisual visual) {
     ui.lifecycle_visual = visual;
-    const char *kicker = "MOTO GPS / ENLACE";
+    const char *kicker = "MINIMAL GPS / ENLACE";
     const char *title = "";
     const char *subtitle = "";
     lv_color_t title_color = kWhite;
@@ -1196,12 +1196,12 @@ void apply_lifecycle_content(LifecycleVisual visual) {
             title_color = kGreen;
             break;
         case LifecycleVisual::Ready:
-            kicker = "MOTO GPS / LISTO";
+            kicker = "MINIMAL GPS / LISTO";
             title = "LISTO PARA RODAR";
             subtitle = "Elige destino en el telefono";
             break;
         case LifecycleVisual::Planning:
-            kicker = "MOTO GPS / RUTA";
+            kicker = "MINIMAL GPS / RUTA";
             title = "CREANDO RUTA";
             subtitle = "Calculando recorrido...";
             break;
@@ -1709,7 +1709,7 @@ void create_navigation_page() {
 
     ui.nav_lifecycle_kicker = make_label(
         ui.nav_lifecycle, &lv_font_montserrat_16, kQuiet,
-        "MOTO GPS / ENLACE");
+        "MINIMAL GPS / ENLACE");
     lv_obj_set_style_text_letter_space(ui.nav_lifecycle_kicker, px(2), 0);
     lv_obj_align(ui.nav_lifecycle_kicker, LV_ALIGN_TOP_MID, 0, px(39));
 

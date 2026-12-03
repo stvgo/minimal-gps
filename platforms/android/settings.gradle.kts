@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "moto-gps-android"
+rootProject.name = "minimal-gps-android"
 include(":app")

@@ -43,7 +43,7 @@ targets:
     info:
       path: App/Info.plist
       properties:
-        CFBundleDisplayName: MOTO GPS
+        CFBundleDisplayName: Minimal GPS
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         ITSAppUsesNonExemptEncryption: false
@@ -51,14 +51,19 @@ targets:
           UIColorName: LaunchBackground
           UIImageName: LaunchLogo
           UIImageRespectsSafeAreaInsets: true
-        NSLocationWhenInUseUsageDescription: MOTO GPS requiere tu ubicación para planificar rutas y mostrar tu velocidad y dirección.
-        NSLocationAlwaysAndWhenInUseUsageDescription: MOTO GPS actualiza tu ubicación en segundo plano y con la pantalla bloqueada durante la navegación.
-        NSBluetoothAlwaysUsageDescription: MOTO GPS usa Bluetooth para comunicarse con la pantalla ESP32-S3 de la moto.
-        NSAppleMusicUsageDescription: MOTO GPS permite controlar Apple Music desde la pantalla de la moto.
+        NSLocationWhenInUseUsageDescription: Minimal GPS requiere tu ubicación para planificar rutas y mostrar tu velocidad y dirección.
+        NSLocationAlwaysAndWhenInUseUsageDescription: Minimal GPS actualiza tu ubicación en segundo plano y con la pantalla bloqueada durante la navegación.
+        NSBluetoothAlwaysUsageDescription: Minimal GPS usa Bluetooth para comunicarse con la pantalla ESP32-S3 de la moto.
+        NSAppleMusicUsageDescription: Minimal GPS permite controlar Apple Music desde la pantalla de la moto.
         UIBackgroundModes:
           - location
           - bluetooth-central
         MOTOGPSGatewayBaseURL: https://moto-gps-waveshare-production.up.railway.app/
+        CFBundleURLTypes:
+          - CFBundleTypeRole: Editor
+            CFBundleURLName: org.example.motogps.auth
+            CFBundleURLSchemes:
+              - motogps
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
         UIApplicationSceneManifest:
@@ -68,7 +73,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.example.motogps
-        PRODUCT_NAME: MOTO GPS
+        PRODUCT_NAME: Minimal GPS
         MARKETING_VERSION: 0.3.1
         CURRENT_PROJECT_VERSION: 6
         SWIFT_VERSION: 5.0
@@ -116,7 +121,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: org.example.motogps.unittests
         SWIFT_VERSION: 5.0
         GENERATE_INFOPLIST_FILE: YES
-        TEST_HOST: $(BUILT_PRODUCTS_DIR)/MOTO GPS.app/MOTO GPS
+        TEST_HOST: $(BUILT_PRODUCTS_DIR)/Minimal GPS.app/Minimal GPS
         BUNDLE_LOADER: $(TEST_HOST)
 
 schemes:

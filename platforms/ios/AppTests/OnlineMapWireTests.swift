@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import MOTO_GPS
+@testable import Minimal_GPS
 
 @MainActor
 final class OnlineMapWireTests: XCTestCase {

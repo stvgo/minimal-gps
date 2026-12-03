@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import MOTO_GPS
+@testable import Minimal_GPS
 
 private actor MapTileTestLoader {
     private(set) var calls = 0

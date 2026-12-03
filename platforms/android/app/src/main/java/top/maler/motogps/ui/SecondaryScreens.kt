@@ -93,7 +93,7 @@ fun DeviceScreen(model: AppModel, actions: DeviceActions, onBack: () -> Unit) {
     val name = when (val c = device.connection) {
         is BleDeviceSnapshot.Connection.Connected -> c.name
         is BleDeviceSnapshot.Connection.Connecting -> c.name
-        else -> "MOTO GPS"
+        else -> "Minimal GPS"
     }
     val detail = when (val c = device.connection) {
         is BleDeviceSnapshot.Connection.Connected ->
@@ -101,7 +101,7 @@ fun DeviceScreen(model: AppModel, actions: DeviceActions, onBack: () -> Unit) {
         is BleDeviceSnapshot.Connection.Failed ->
             if (c.message.contains("靠近") || c.message.contains("配对")) c.message else "${c.message}. Asegúrate de que la pantalla esté encendida y cerca."
         BleDeviceSnapshot.Connection.BluetoothUnavailable -> "Por favor activa el Bluetooth."
-        BleDeviceSnapshot.Connection.PermissionRequired -> "Permite a MOTO GPS conectar dispositivos Bluetooth."
+        BleDeviceSnapshot.Connection.PermissionRequired -> "Permite a Minimal GPS conectar dispositivos Bluetooth."
         BleDeviceSnapshot.Connection.Scanning -> "Mantén la pantalla AMOLED encendida cerca del teléfono."
         is BleDeviceSnapshot.Connection.Connecting -> c.detail ?: "Conectando con la pantalla AMOLED..."
         BleDeviceSnapshot.Connection.Idle -> "Conecta la pantalla para ver la navegación en tu manubrio."
@@ -144,7 +144,7 @@ fun DeviceScreen(model: AppModel, actions: DeviceActions, onBack: () -> Unit) {
             }
             section(
                 "forget",
-                footer = "Úsalo si cambiaste de pantalla o hay problemas de enlace. También puedes desvincular MOTO GPS en los ajustes de Bluetooth de Android.",
+                footer = "Úsalo si cambiaste de pantalla o hay problemas de enlace. También puedes desvincular Minimal GPS en los ajustes de Bluetooth de Android.",
             ) {
                 ActionRow("Olvidar pantalla y buscar de nuevo", Icons.Outlined.LinkOff, showChevron = false, onClick = model::forgetDevice)
             }
@@ -290,7 +290,7 @@ fun DataUseScreen(onBack: () -> Unit) {
             section("bluetooth", header = "蓝牙与音乐") {
                 BodyText("连接圆屏后，导航、速度及周边地图通过加密的蓝牙连接同步。开启“通知使用权”后，正在播放的曲名、歌手和播放状态也会同步到圆屏，圆屏可控制上一首、播放或暂停、下一首。")
                 SectionDivider()
-                BodyText("音乐信息不发送到 MOTO GPS 的导航服务器，也不读取通知内容。不开启音乐控制不影响地点搜索和导航。")
+                BodyText("音乐信息不发送到 Minimal GPS 的导航服务器，也不读取通知内容。不开启音乐控制不影响地点搜索和导航。")
             }
             section("storage", header = "存储与清理") {
                 BodyText("最近地点、已连接圆屏的蓝牙地址和下载地图保存在手机上。首页可清空最近搜索；地图与离线下载页面可删除下载包、清理临时缓存。卸载 App 会移除它的本地数据。")

@@ -125,7 +125,7 @@ struct ContentView: View {
         }
         .listStyle(.insetGrouped)
         .scrollDismissesKeyboard(.interactively)
-        .navigationTitle("MOTO GPS")
+        .navigationTitle("Minimal GPS")
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
                 Button { showsGatewaySettings = true } label: { Image(systemName: "gearshape") }
@@ -714,7 +714,7 @@ struct ContentView: View {
     private var deviceName: String {
         switch model.device.connection {
         case let .connected(name), let .connecting(name): return name
-        default: return "MOTO GPS"
+        default: return "Minimal GPS"
         }
     }
 
@@ -725,7 +725,7 @@ struct ContentView: View {
         case .failed:
             return "No se pudo conectar. Asegúrate de que la pantalla esté encendida y cerca."
         case .bluetoothUnavailable:
-            return "Activa el Bluetooth y concede permisos a MOTO GPS."
+            return "Activa el Bluetooth y concede permisos a Minimal GPS."
         case .scanning, .connecting:
             return "Mantén la pantalla encendida cerca del iPhone."
         case .idle:

@@ -47,7 +47,7 @@ async function searchPhotonPlaces(keywords, origin, fetchImpl, signal) {
     }
 
     const response = await fetchImpl(url, {
-      headers: { Accept: "application/json", "User-Agent": "MOTO-GPS/1.0" },
+      headers: { Accept: "application/json", "User-Agent": "Minimal-GPS/1.0" },
       signal,
     });
     if (!response.ok) return [];

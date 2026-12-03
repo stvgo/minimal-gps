@@ -416,7 +416,7 @@ class Esp32BleCentral(
         phase = Phase.BONDING
         snapshot = snapshot.copy(connection = BleDeviceSnapshot.Connection.Connecting(deviceName(), "Por favor acepta la solicitud de vinculación en el teléfono"))
         startStageTimeout(BOND_TIMEOUT_MS) {
-            recoverFromTransportError("La vinculación no se completó. Por favor elimina MOTO GPS en Ajustes de Bluetooth y reintenta")
+            recoverFromTransportError("La vinculación no se completó. Por favor elimina Minimal GPS en Ajustes de Bluetooth y reintenta")
         }
     }
 
@@ -429,7 +429,7 @@ class Esp32BleCentral(
                 if (tx == null) discoverServices() else subscribe()
             }
             BluetoothDevice.BOND_NONE -> if (previous == BluetoothDevice.BOND_BONDING) {
-                recoverFromTransportError("配对失败。请在系统蓝牙设置中删除 MOTO GPS，再重新连接")
+                recoverFromTransportError("配对失败。请在系统蓝牙设置中删除 Minimal GPS，再重新连接")
             }
         }
     }
@@ -444,7 +444,7 @@ class Esp32BleCentral(
     private fun configureCharacteristics(source: BluetoothGatt) {
         val service = source.getService(serviceUuid)
         if (service == null) {
-            recoverFromTransportError("设备缺少 MOTO GPS 导航服务")
+            recoverFromTransportError("设备缺少 Minimal GPS 导航服务")
             return
         }
         val rxCharacteristic = service.getCharacteristic(phoneToDeviceUuid)
@@ -648,7 +648,7 @@ class Esp32BleCentral(
     companion object {
         private const val TAG = "MotoBLE"
         private const val KNOWN_ADDRESS_KEY = "MotoGPS.KnownPeripheralAddress"
-        private const val DEFAULT_NAME = "MOTO GPS"
+        private const val DEFAULT_NAME = "Minimal GPS"
         private const val REQUESTED_MTU = 517
         private const val DEFAULT_FRAME_SIZE = 20
         private const val CONNECT_TIMEOUT_MS = 12_000L

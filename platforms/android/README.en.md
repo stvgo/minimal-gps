@@ -36,14 +36,14 @@ ported from `ESP32BLECentral.swift` into `ble/BleProtocolEngine.kt`; the GATT si
   addressing convert between GCJ-02 and WGS84, once.
 - **Pairing.** The first connection shows the system pairing prompt (LE Secure
   Connections, Just Works); tap "Pair". The firmware requires encryption and the app never
-  bypasses it. If pairing breaks, remove MOTO GPS in system Bluetooth settings, clear the
+  bypasses it. If pairing breaks, remove Minimal GPS in system Bluetooth settings, clear the
   bond on the screen and retry; the device page also offers "forget this screen".
 - **MTU.** The app requests 517 and frames by `min(MTU-3, 512)`; ATT MTU 23 works too.
 - **Locked-screen rides.** "Start navigation" starts a `location|connectedDevice`
   foreground service with a persistent notification (remaining distance, "end
   navigation") and a bounded partial wake lock for the ride only. "Allow all the time"
   location is not required. Aggressive battery managers on some Android skins may still
-  need MOTO GPS set to unrestricted background activity.
+  need Minimal GPS set to unrestricted background activity.
 - **Music.** With notification access granted, the app reads the active media session
   and runs previous / play-pause / next from the round screen. Works with players that
   publish a media session (NetEase Cloud Music, QQ Music, Spotify, …). "Like" is reported

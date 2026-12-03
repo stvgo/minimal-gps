@@ -1,8 +1,8 @@
 > **Idioma / Language:** Español · [English](README.en.md)
 
-# MOTO GPS
+# Minimal GPS
 
-![MOTO GPS Navegador Circular para Moto](assets/brand/moto-gps-cover.png)
+![Minimal GPS Navegador Circular para Moto](assets/brand/minimal-gps-cover.png)
 
 **Navegador GPS compacto y minimalista para motocicleta**, pensado para las vías, ciudades y carreteras de **Colombia y Latinoamérica**.
 
@@ -69,5 +69,5 @@ La documentación técnica detallada del hardware original y guías heredadas se
 
 ## Licencia y atribución
 
-Este repositorio es un fork adaptado y mantenido por **Stiven Valeriano** ([@stvgo](https://github.com/stvgo)) a partir del proyecto original `moto-gps-waveshare`.
+Este repositorio es un fork adaptado y mantenido por **Stiven Valeriano** ([@stvgo](https://github.com/stvgo)) a partir del proyecto original `moto-gps-waveshare` (ahora renombrado a **Minimal GPS**).
 Consulta [LICENSE.md](LICENSE.md), [NOTICE](NOTICE) y [THIRD_PARTY_NOTICES.en.md](THIRD_PARTY_NOTICES.en.md) para más detalles sobre licencias y componentes de terceros.

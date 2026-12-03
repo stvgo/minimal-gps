@@ -1,6 +1,6 @@
 {
-  "name": "MOTO GPS 手机导航",
-  "short_name": "MOTO GPS",
+  "name": "Minimal GPS 手机导航",
+  "short_name": "Minimal GPS",
   "description": "摩托车圆屏导航的手机前台版本",
   "start_url": "./",
   "scope": "./",

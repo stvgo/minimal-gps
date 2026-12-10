@@ -6,12 +6,17 @@ use crate::{
         rdp_simplify,
     },
     llm_advisor::TripCandidateSummary,
-    models::{Maneuver, Point, RecordTripRequest, RecordTripResponse, RouteBundle, TrafficSegment},
+    models::{
+        truncate_utf8_bytes, Maneuver, Point, RecordTripRequest, RecordTripResponse, RouteBundle,
+        TrafficSegment, MAX_BLE_INSTRUCTION_BYTES, MAX_BLE_ROAD_NAME_BYTES,
+    },
+    storage::AppStorage,
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use tokio::sync::RwLock;
 
@@ -36,6 +41,8 @@ pub struct LearnedTrip {
     pub via_waypoints: Vec<Point>,
     pub corridor_summary: String,
     pub preference_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -79,10 +86,12 @@ pub struct ScoredRoute {
 
 pub struct RouteMemoryStore {
     storage_path: PathBuf,
+    db_storage: Option<Arc<AppStorage>>,
     data: RwLock<LearnedMemoryData>,
 }
 
 impl RouteMemoryStore {
+    #[allow(dead_code)]
     pub fn load_or_new(storage_path: PathBuf) -> Self {
         let data = load_from_disk(&storage_path).unwrap_or_default();
         tracing::info!(
@@ -93,6 +102,40 @@ impl RouteMemoryStore {
         );
         Self {
             storage_path,
+            db_storage: None,
+            data: RwLock::new(data),
+        }
+    }
+
+    pub async fn load_with_storage(storage_path: PathBuf, storage: Arc<AppStorage>) -> Self {
+        let disk_data = load_from_disk(&storage_path);
+        let db_data = if storage.is_postgres() {
+            storage
+                .load_kv("learned_routes_v1")
+                .await
+                .ok()
+                .flatten()
+                .and_then(|json| serde_json::from_str::<LearnedMemoryData>(&json).ok())
+        } else {
+            None
+        };
+        let data = match (db_data, disk_data) {
+            (Some(db), Some(disk)) => {
+                if db.trips.len() >= disk.trips.len() { db } else { disk }
+            }
+            (Some(db), None) => db,
+            (None, Some(disk)) => disk,
+            (None, None) => LearnedMemoryData::default(),
+        };
+        tracing::info!(
+            "Loaded route memory ({}): {} trips, {} corridor cells",
+            storage.backend_name(),
+            data.trips.len(),
+            data.corridors.len()
+        );
+        Self {
+            storage_path,
+            db_storage: if storage.is_postgres() { Some(storage) } else { None },
             data: RwLock::new(data),
         }
     }
@@ -102,19 +145,54 @@ impl RouteMemoryStore {
         (guard.trips.len(), guard.corridors.len())
     }
 
+    #[allow(dead_code)]
     pub async fn snapshot(&self) -> LearnedMemoryData {
         self.data.read().await.clone()
     }
 
-    pub async fn update_trip_summary(&self, trip_id: &str, summary: String) {
-        let mut guard = self.data.write().await;
-        if let Some(trip) = guard.trips.iter_mut().find(|t| t.id == trip_id) {
-            trip.corridor_summary = summary;
-            let _ = save_to_disk(&self.storage_path, &guard);
+    pub async fn trips_for_user(&self, user_id: Option<&str>) -> Vec<LearnedTrip> {
+        let guard = self.data.read().await;
+        guard
+            .trips
+            .iter()
+            .filter(|t| trip_visible_to_user(t.user_id.as_deref(), user_id))
+            .cloned()
+            .collect()
+    }
+
+    async fn persist_memory(&self, data: &LearnedMemoryData) {
+        if let Err(e) = save_to_disk(&self.storage_path, data) {
+            tracing::warn!("Could not persist learned routes to disk: {}", e);
+        }
+        if let Some(ref db) = self.db_storage {
+            if let Ok(json) = serde_json::to_string(data) {
+                if let Err(e) = db.save_kv("learned_routes_v1", &json).await {
+                    tracing::warn!("Could not persist learned routes to DB: {}", e);
+                }
+            }
         }
     }
 
-    pub async fn record_trip(&self, req: &RecordTripRequest) -> Result<(RecordTripResponse, LearnedTrip), String> {
+    pub async fn update_trip_summary(&self, trip_id: &str, summary: String) {
+        let snapshot_to_save = {
+            let mut guard = self.data.write().await;
+            if let Some(trip) = guard.trips.iter_mut().find(|t| t.id == trip_id) {
+                trip.corridor_summary = summary;
+                Some(guard.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(data) = snapshot_to_save {
+            self.persist_memory(&data).await;
+        }
+    }
+
+    pub async fn record_trip(
+        &self,
+        req: &RecordTripRequest,
+        user_id: Option<&str>,
+    ) -> Result<(RecordTripResponse, LearnedTrip), String> {
         let mut raw_points: Vec<Point> = Vec::with_capacity(req.points.len());
         let mut seg_speeds: Vec<f64> = Vec::with_capacity(req.points.len());
 
@@ -252,9 +330,10 @@ impl RouteMemoryStore {
 
         prune_corridors_if_needed(&mut guard.corridors);
 
-        // 3. Merge or insert LearnedTrip
+        // 3. Merge or insert LearnedTrip (scoped to user_id when present)
         let stored_trip = if let Some(existing) = guard.trips.iter_mut().find(|t| {
-            point_distance_m(&t.origin, &req.origin) <= 220.0
+            t.user_id.as_deref() == user_id
+                && point_distance_m(&t.origin, &req.origin) <= 220.0
                 && point_distance_m(&t.destination, &req.destination) <= 220.0
                 && polyline_overlap_ratio(&t.simplified_polyline, &simplified, 65.0) >= 0.65
         }) {
@@ -295,6 +374,7 @@ impl RouteMemoryStore {
                 via_waypoints: via_waypoints.clone(),
                 corridor_summary: summary,
                 preference_count: 1,
+                user_id: user_id.map(str::to_string),
             };
             guard.trips.push(new_trip.clone());
             if guard.trips.len() > MAX_LEARNED_TRIPS {
@@ -308,9 +388,9 @@ impl RouteMemoryStore {
             new_trip
         };
 
-        if let Err(e) = save_to_disk(&self.storage_path, &guard) {
-            tracing::warn!("Could not persist learned routes: {}", e);
-        }
+        let snapshot_to_save = guard.clone();
+        drop(guard);
+        self.persist_memory(&snapshot_to_save).await;
 
         let resp = RecordTripResponse {
             status: "ok".to_string(),
@@ -352,26 +432,29 @@ impl RouteMemoryStore {
         }
 
         let now_ms = current_epoch_ms();
-        let mut guard = self.data.write().await;
-        let start = closest_idx;
-        let end = (closest_idx + 4).min(previous_route.polyline.len() - 1);
-        for i in start..end {
-            let key = corridor_cell_key(
-                &previous_route.polyline[i],
-                &previous_route.polyline[i + 1],
-            );
-            let cell = guard.corridors.entry(key).or_insert_with(|| CorridorCell {
-                avg_speed_mps: 6.5,
-                sample_count: 0,
-                preference_weight: 0.0,
-                avoidance_count: 0,
-                last_seen_ms: now_ms,
-            });
-            cell.avoidance_count = cell.avoidance_count.saturating_add(1);
-            cell.last_seen_ms = now_ms;
-        }
-        prune_corridors_if_needed(&mut guard.corridors);
-        let _ = save_to_disk(&self.storage_path, &guard);
+        let snapshot_to_save = {
+            let mut guard = self.data.write().await;
+            let start = closest_idx;
+            let end = (closest_idx + 4).min(previous_route.polyline.len() - 1);
+            for i in start..end {
+                let key = corridor_cell_key(
+                    &previous_route.polyline[i],
+                    &previous_route.polyline[i + 1],
+                );
+                let cell = guard.corridors.entry(key).or_insert_with(|| CorridorCell {
+                    avg_speed_mps: 6.5,
+                    sample_count: 0,
+                    preference_weight: 0.0,
+                    avoidance_count: 0,
+                    last_seen_ms: now_ms,
+                });
+                cell.avoidance_count = cell.avoidance_count.saturating_add(1);
+                cell.last_seen_ms = now_ms;
+            }
+            prune_corridors_if_needed(&mut guard.corridors);
+            guard.clone()
+        };
+        self.persist_memory(&snapshot_to_save).await;
     }
 
     /// Find historical trips/shortcuts whose origin/destination OR traversed corridor
@@ -381,13 +464,16 @@ impl RouteMemoryStore {
         origin: &Point,
         destination: &Point,
         hour_colombia: u8,
+        user_id: Option<&str>,
     ) -> (Vec<MatchedLearnedShortcut>, Vec<TripCandidateSummary>) {
         let guard = self.data.read().await;
         let mut matches = Vec::new();
         let mut summaries = Vec::new();
 
         for trip in &guard.trips {
-            if trip.simplified_polyline.len() < 2 {
+            if trip.simplified_polyline.len() < 2
+                || !trip_visible_to_user(trip.user_id.as_deref(), user_id)
+            {
                 continue;
             }
 
@@ -682,8 +768,11 @@ pub fn synthesize_learned_route_bundle(
             id: maneuver_id,
             maneuver_type: m_type.to_string(),
             route_offset_m: cum[i].round(),
-            road_name: match_info.trip.destination_name.clone(),
-            instruction: format!("Sigue tu ruta habitual hacia {}", match_info.trip.destination_name),
+            road_name: truncate_utf8_bytes(&match_info.trip.destination_name, MAX_BLE_ROAD_NAME_BYTES),
+            instruction: truncate_utf8_bytes(
+                &format!("Sigue tu ruta habitual hacia {}", match_info.trip.destination_name),
+                MAX_BLE_INSTRUCTION_BYTES,
+            ),
             roundabout_exit: 0,
         });
         maneuver_id += 1;
@@ -693,7 +782,7 @@ pub fn synthesize_learned_route_bundle(
         id: maneuver_id,
         maneuver_type: "arrive".to_string(),
         route_offset_m: dist_m.round(),
-        road_name: match_info.trip.destination_name.clone(),
+        road_name: truncate_utf8_bytes(&match_info.trip.destination_name, MAX_BLE_ROAD_NAME_BYTES),
         instruction: "Llegaste a tu destino".to_string(),
         roundabout_exit: 0,
     });
@@ -912,6 +1001,14 @@ fn prune_corridors_if_needed(corridors: &mut HashMap<String, CorridorCell>) {
     items.truncate(MAX_CORRIDOR_CELLS);
     let keep: std::collections::HashSet<String> = items.into_iter().map(|i| i.0).collect();
     corridors.retain(|k, _| keep.contains(k));
+}
+
+fn trip_visible_to_user(trip_owner: Option<&str>, caller_user_id: Option<&str>) -> bool {
+    match (trip_owner, caller_user_id) {
+        (Some(owner), Some(caller)) => owner == caller,
+        (Some(_), None) => false,
+        (None, _) => true,
+    }
 }
 
 fn load_from_disk(path: &Path) -> Option<LearnedMemoryData> {

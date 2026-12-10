@@ -91,7 +91,7 @@ final class PreviewSelectedRouteProvider: NavigationRouteProviding, @unchecked S
         return try await liveProvider.route(for: request)
     }
 
-    private static func distanceM(from start: WGS84Point, to end: WGS84Point) -> Double {
+    static func distanceM(from start: WGS84Point, to end: WGS84Point) -> Double {
         let earthRadiusM = 6_371_000.0
         let startLatitude = start.latitudeDeg * .pi / 180
         let endLatitude = end.latitudeDeg * .pi / 180

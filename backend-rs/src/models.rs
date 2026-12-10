@@ -79,6 +79,29 @@ impl Point {
     }
 }
 
+pub const MAX_BLE_ROAD_NAME_BYTES: usize = 63;
+pub const MAX_BLE_INSTRUCTION_BYTES: usize = 95;
+pub const MAX_BLE_ROUNDABOUT_EXIT: u32 = 32;
+
+/// Truncate a UTF-8 string to at most `max_bytes` bytes on a valid character
+/// boundary so mobile BLE v1 encoders never reject long provider strings with
+/// `Error::StringTooLong`.
+pub fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {
+    let trimmed = input.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_string();
+    }
+    let mut end = 0usize;
+    for (idx, ch) in trimmed.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    trimmed[..end].trim_end().to_string()
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Maneuver {
     pub id: u32,
@@ -179,4 +202,100 @@ pub struct RecordTripResponse {
     pub learned_shortcut_extracted: bool,
     pub corridor_cells_updated: usize,
     pub message: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct UserProfile {
+    pub id: String,
+    pub email: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+    pub created_at_ms: u64,
+    pub last_login_at_ms: u64,
+}
+
+#[derive(Deserialize, Debug)]
+pub struct AuthExchangeRequest {
+    pub ticket: String,
+    pub code_verifier: String,
+}
+
+#[derive(Serialize, Debug)]
+pub struct AuthSessionResponse {
+    pub protocol_version: u32,
+    pub access_token: String,
+    pub expires_at_ms: u64,
+    pub user: UserProfile,
+}
+
+#[derive(Serialize, Debug)]
+pub struct AuthMeResponse {
+    pub protocol_version: u32,
+    pub user: UserProfile,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refreshed_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+}
+
+pub fn default_favorite_icon() -> String {
+    "star".to_string()
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct FavoriteAddress {
+    pub id: String,
+    pub label: String,
+    #[serde(default = "default_favorite_icon")]
+    pub icon: String,
+    #[serde(default)]
+    pub place_id: String,
+    pub place_name: String,
+    #[serde(default)]
+    pub address: String,
+    #[serde(default)]
+    pub city: String,
+    #[serde(default)]
+    pub district: String,
+    #[serde(default)]
+    pub display_area: String,
+    pub location: Point,
+    #[serde(default)]
+    pub sort_order: i32,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Deserialize, Debug)]
+pub struct CreateFavoriteRequest {
+    pub label: String,
+    pub icon: Option<String>,
+    pub place_id: Option<String>,
+    pub place_name: String,
+    pub address: Option<String>,
+    pub city: Option<String>,
+    pub district: Option<String>,
+    pub display_area: Option<String>,
+    pub location: Point,
+    pub sort_order: Option<i32>,
+}
+
+#[derive(Deserialize, Debug)]
+pub struct UpdateFavoriteRequest {
+    pub label: Option<String>,
+    pub icon: Option<String>,
+    pub sort_order: Option<i32>,
+}
+
+#[derive(Serialize, Debug)]
+pub struct FavoritesListResponse {
+    pub protocol_version: u32,
+    pub favorites: Vec<FavoriteAddress>,
+}
+
+#[derive(Serialize, Debug)]
+pub struct FavoriteEnvelope {
+    pub protocol_version: u32,
+    pub favorite: FavoriteAddress,
 }

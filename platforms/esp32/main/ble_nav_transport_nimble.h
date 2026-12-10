@@ -82,6 +82,7 @@ class BleNavTransport {
   static void rx_task(void* argument);
 
   int register_gatt_service();
+  void request_conn_params(std::uint16_t conn_handle);
   void advertise();
   void run_rx_worker();
   void note_link(bool active);
@@ -105,7 +106,7 @@ class BleNavTransport {
   moto::ble::Reassembler reassembler_{moto::ble::ReassemblerConfig{
       moto::ble::kDefaultMaxMessageSize, 3'500, true}};
   moto::ble::SequenceGenerator tx_sequence_{};
-  moto::ble::LinkWatchdog watchdog_{8'000};
+  moto::ble::LinkWatchdog watchdog_{12'000};
   PendingAck pending_ack_{};
   std::atomic<std::uint16_t> connection_handle_{kNoConnection};
   // Written by NimBLE while registering the static GATT table, before the
@@ -124,6 +125,7 @@ class BleNavTransport {
   std::atomic<bool> connected_{false};
   std::atomic<bool> encrypted_{false};
   std::atomic<bool> subscribed_{false};
+  std::atomic<bool> conn_params_updated_{false};
   std::atomic<bool> advertising_{false};
   std::atomic<std::uint32_t> last_adv_attempt_ms_{0};
   std::uint8_t own_address_type_ = 0;

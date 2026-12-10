@@ -6,6 +6,8 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import top.maler.motogps.core.BleNavigationSnapshotInput
+import top.maler.motogps.core.NavCoreSnapshot
 
 class BlePoliciesTest {
     private fun deviceReady(
@@ -142,5 +144,21 @@ class BlePoliciesTest {
         assertFalse(BleOutboundBatch.requiresGeometry(hasGeometry = true, geometryChanged = false, pendingFrameCount = 10, snapshotFrameCount = 2))
         assertTrue(BleOutboundBatch.requiresGeometry(hasGeometry = true, geometryChanged = false, pendingFrameCount = 127, snapshotFrameCount = 2))
         assertFalse(BleOutboundBatch.requiresGeometry(hasGeometry = false, geometryChanged = true, pendingFrameCount = 0, snapshotFrameCount = 2))
+    }
+
+    @Test
+    fun snapshotInputWrapsHeadingNearNorthAndClampsRoundaboutExit() {
+        for (heading in listOf(359.996, 360.0, -0.001, -360.0, 719.999, Double.NaN, Double.POSITIVE_INFINITY)) {
+            val input = BleNavigationSnapshotInput.from(
+                NavCoreSnapshot(headingDeg = heading, roundaboutExit = 45),
+                routeToken = 1L,
+            )
+            assertEquals("heading=$heading should wrap to 0", 0, input.headingCentiDegrees)
+            assertEquals(32, input.roundaboutExit)
+        }
+        val east = BleNavigationSnapshotInput.from(NavCoreSnapshot(headingDeg = 90.25), routeToken = 1L)
+        assertEquals(9_025, east.headingCentiDegrees)
+        val negative = BleNavigationSnapshotInput.from(NavCoreSnapshot(headingDeg = -90.0), routeToken = 1L)
+        assertEquals(27_000, negative.headingCentiDegrees)
     }
 }

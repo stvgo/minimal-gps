@@ -22,12 +22,18 @@ enum AmapGatewayError: LocalizedError {
 final class AmapGatewayRouteProvider: NavigationRouteProviding, @unchecked Sendable {
     private let baseURL: URL
     private let session: URLSession
+    private let tokenProvider: @Sendable () -> String?
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
-    init(baseURL: URL, session: URLSession = .shared) {
+    init(
+        baseURL: URL,
+        session: URLSession = .shared,
+        tokenProvider: @escaping @Sendable () -> String? = { nil }
+    ) {
         self.baseURL = baseURL
         self.session = session
+        self.tokenProvider = tokenProvider
     }
 
     func route(for request: RouteRequest) async throws -> RouteEnvelope {
@@ -41,6 +47,9 @@ final class AmapGatewayRouteProvider: NavigationRouteProviding, @unchecked Senda
         urlRequest.timeoutInterval = 15
         urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
         urlRequest.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let token = tokenProvider(), !token.isEmpty {
+            urlRequest.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
         urlRequest.httpBody = try encoder.encode(request)
 
         let (data, response) = try await session.data(for: urlRequest)
@@ -75,6 +84,9 @@ final class AmapGatewayRouteProvider: NavigationRouteProviding, @unchecked Senda
         urlRequest.timeoutInterval = 15
         urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
         urlRequest.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let token = tokenProvider(), !token.isEmpty {
+            urlRequest.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
         urlRequest.httpBody = try encoder.encode(request)
 
         let (data, response) = try await session.data(for: urlRequest)
@@ -129,6 +141,9 @@ final class AmapGatewayRouteProvider: NavigationRouteProviding, @unchecked Senda
         urlRequest.timeoutInterval = 10
         urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
         urlRequest.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let token = tokenProvider(), !token.isEmpty {
+            urlRequest.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
         guard let body = try? encoder.encode(payload) else { return }
         urlRequest.httpBody = body
         _ = try? await session.data(for: urlRequest)

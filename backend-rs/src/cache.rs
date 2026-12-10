@@ -88,6 +88,17 @@ impl<V: Clone> TtlCache<V> {
         );
     }
 
+    pub async fn take(&self, key: &str) -> Option<V> {
+        let now = Instant::now();
+        let mut guard = self.entries.write().await;
+        let entry = guard.remove(key)?;
+        if now <= entry.expires_at {
+            Some(entry.value)
+        } else {
+            None
+        }
+    }
+
     pub async fn stats(&self) -> (usize, u64, u64) {
         let guard = self.entries.read().await;
         (

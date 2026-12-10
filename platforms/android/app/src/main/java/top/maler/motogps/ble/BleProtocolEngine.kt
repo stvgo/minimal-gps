@@ -72,8 +72,10 @@ class BleProtocolEngine(
     private val outbound = ArrayDeque<Outbound>()
     private var writeInFlight = false
     private var busyRetries = 0
+    private var consecutiveWriteFailures = 0
     private var lastWriteWithoutResponseAtMs = 0L
     private var writePumpJob: Job? = null
+    private var writeWatchdogJob: Job? = null
 
     private var handshakeJob: Job? = null
     private var heartbeatJob: Job? = null
@@ -121,6 +123,7 @@ class BleProtocolEngine(
         heartbeatJob?.cancel(); heartbeatJob = null
         navigationTransmitJob?.cancel(); navigationTransmitJob = null
         writePumpJob?.cancel(); writePumpJob = null
+        writeWatchdogJob?.cancel(); writeWatchdogJob = null
         heartbeatClock.reset()
         lastNavigationTransmitAtMs = 0
         lastWriteWithoutResponseAtMs = 0
@@ -139,6 +142,7 @@ class BleProtocolEngine(
         outbound.clear()
         writeInFlight = false
         busyRetries = 0
+        consecutiveWriteFailures = 0
         commandIdBySequence.clear()
         commandStatusById.clear()
         receivedCommandOrder.clear()
@@ -162,11 +166,24 @@ class BleProtocolEngine(
     }
 
     fun onWriteComplete(success: Boolean) {
+        writeWatchdogJob?.cancel()
+        writeWatchdogJob = null
         writeInFlight = false
         if (!success) {
-            fail("圆屏写入失败，正在重新连接")
+            consecutiveWriteFailures += 1
+            // A transient GATT write failure (e.g. GATT_CONNECTION_CONGESTED) may
+            // drop a fragment; force route geometry to resync on the next snapshot
+            // without immediately tearing down a recoverable BLE link.
+            lastRouteGeometrySignature = null
+            trace("write failed ($consecutiveWriteFailures/$MAX_CONSECUTIVE_WRITE_FAILURES)")
+            if (consecutiveWriteFailures >= MAX_CONSECUTIVE_WRITE_FAILURES) {
+                fail("圆屏写入连续失败，正在重新连接")
+                return
+            }
+            scheduleWritePump(WRITE_ERROR_BACKOFF_MS)
             return
         }
+        consecutiveWriteFailures = 0
         flushWrites()
     }
 
@@ -374,7 +391,7 @@ class BleProtocolEngine(
             writeInFlight = false
             outbound.addFirst(head)
             busyRetries += 1
-            if (busyRetries > 100) {
+            if (busyRetries > MAX_BUSY_RETRIES) {
                 fail("圆屏蓝牙发送持续繁忙，正在重新连接")
                 return
             }
@@ -384,6 +401,25 @@ class BleProtocolEngine(
         busyRetries = 0
         if (!head.withResponse) lastWriteWithoutResponseAtMs = now
         markMapFragmentWritten(head.frame)
+        scheduleWriteWatchdog()
+    }
+
+    private fun scheduleWriteWatchdog() {
+        writeWatchdogJob?.cancel()
+        writeWatchdogJob = scope.launch {
+            delay(WRITE_CALLBACK_TIMEOUT_MS)
+            writeWatchdogJob = null
+            if (!writeInFlight) return@launch
+            writeInFlight = false
+            consecutiveWriteFailures += 1
+            lastRouteGeometrySignature = null
+            trace("GATT write callback timed out ($consecutiveWriteFailures/$MAX_CONSECUTIVE_WRITE_FAILURES)")
+            if (consecutiveWriteFailures >= MAX_CONSECUTIVE_WRITE_FAILURES) {
+                fail("圆屏写入回调超时，正在重新连接")
+                return@launch
+            }
+            flushWrites()
+        }
     }
 
     private fun scheduleWritePump(delayMs: Long) {
@@ -422,16 +458,17 @@ class BleProtocolEngine(
         if (!protocolReady) return
         pendingNavigationState = null
         val signature = routeGeometrySignature(state)
-        try {
-            // NavigationSnapshot is at most 211 bytes in v1: at most two values
-            // of the smallest negotiated MTU worth checking before encoding.
-            val geometryRequired = BleOutboundBatch.requiresGeometry(
-                hasGeometry = signature != null,
-                geometryChanged = signature != lastRouteGeometrySignature,
-                pendingFrameCount = outbound.size,
-                snapshotFrameCount = 2,
-            )
-            val frames = BleOutboundBatch.encodeNavigation(
+        // NavigationSnapshot is at most 211 bytes in v1: at most two values
+        // of the smallest negotiated MTU worth checking before encoding.
+        val geometryRequired = BleOutboundBatch.requiresGeometry(
+            hasGeometry = signature != null,
+            geometryChanged = signature != lastRouteGeometrySignature,
+            pendingFrameCount = outbound.size,
+            snapshotFrameCount = 2,
+        )
+        var geometryIncluded = false
+        val frames = try {
+            val encoded = BleOutboundBatch.encodeNavigation(
                 geometryRequired = geometryRequired,
                 encodeGeometry = { codec.encodeRouteGeometry(state) },
                 encodeSnapshot = {
@@ -440,15 +477,38 @@ class BleProtocolEngine(
                     )
                 },
             )
-            val didReset = send(frames)
-            lastRouteGeometrySignature = if (signature == null || geometryRequired || !didReset) signature else null
-            lastNavigationTransmitAtMs = clock()
-            flushPendingMapScene()
+            geometryIncluded = geometryRequired
+            encoded
         } catch (error: Exception) {
-            if (pendingNavigationState == null) pendingNavigationState = state
-            fail(error.message ?: "导航数据编码失败")
-            return
+            // Local encoding errors must never tear down a healthy BLE link or
+            // poison pendingNavigationState for the next reconnect loop.
+            trace("navigation encode failed (geometryRequired=$geometryRequired): ${error.message}")
+            if (geometryRequired) {
+                try {
+                    lastRouteGeometrySignature = null
+                    codec.encodeNavigationSnapshot(
+                        BleNavigationSnapshotInput.from(state, BleProtocolCodec.routeToken(state.routeId)),
+                    )
+                } catch (fallbackError: Exception) {
+                    trace("dropped unencodable navigation snapshot: ${fallbackError.message}")
+                    if (pendingNavigationState != null) scheduleNavigationTransmit()
+                    return
+                }
+            } else {
+                trace("dropped unencodable navigation snapshot: ${error.message}")
+                if (pendingNavigationState != null) scheduleNavigationTransmit()
+                return
+            }
         }
+        val didReset = send(frames)
+        lastRouteGeometrySignature = when {
+            signature == null -> null
+            geometryIncluded -> signature
+            didReset -> null
+            else -> lastRouteGeometrySignature
+        }
+        lastNavigationTransmitAtMs = clock()
+        flushPendingMapScene()
         if (pendingNavigationState != null) scheduleNavigationTransmit()
     }
 
@@ -456,11 +516,14 @@ class BleProtocolEngine(
         val codec = codec ?: return
         val state = pendingMediaState ?: return
         if (!protocolReady || peerCapabilities and BleHandshakeGate.CAPABILITY_MEDIA_STATE == 0L) return
-        try {
-            send(codec.encodeMediaState(state))
+        val frames = try {
+            codec.encodeMediaState(state)
         } catch (error: Exception) {
-            fail(error.message ?: "音乐数据编码失败")
+            trace("dropped unencodable media state: ${error.message}")
+            pendingMediaState = null
+            return
         }
+        send(frames)
     }
 
     private fun pauseMapSceneRetries(nowMs: Long) {
@@ -480,15 +543,18 @@ class BleProtocolEngine(
             mapSceneDelivery.resetForRetry()
         }
         if (!mapSceneDelivery.shouldSend(scene.revision, outbound.size)) return
-        try {
-            val frames = codec.encodeMapScene(scene.input)
-            mapSceneDelivery.queued(scene.revision, codec.lastEncodedSequence)
-            mapSceneFinalFrame = frames.lastOrNull()
-            send(frames)
-            trace("map queued revision=${scene.revision} roads=${scene.input.roads.size} buildings=${scene.input.buildings.size} frames=${frames.size}")
+        val frames = try {
+            codec.encodeMapScene(scene.input)
         } catch (error: Exception) {
-            fail(error.message ?: "周边地图编码失败")
+            trace("dropped unencodable map scene rev=${scene.revision}: ${error.message}")
+            pendingMapScene = null
+            mapSceneFinalFrame = null
+            return
         }
+        mapSceneDelivery.queued(scene.revision, codec.lastEncodedSequence)
+        mapSceneFinalFrame = frames.lastOrNull()
+        send(frames)
+        trace("map queued revision=${scene.revision} roads=${scene.input.roads.size} buildings=${scene.input.buildings.size} frames=${frames.size}")
     }
 
     // ---------------------------------------------------------------- liveness
@@ -557,7 +623,11 @@ class BleProtocolEngine(
         /** Frozen v1 ceiling of 5 Hz; the terminal interpolates locally at 40 Hz. */
         const val NAVIGATION_TRANSMIT_INTERVAL_MS = 200L
         const val PACING_MS = 15L
-        private const val BUSY_RETRY_MS = 20L
+        private const val BUSY_RETRY_MS = 30L
+        private const val MAX_BUSY_RETRIES = 200
+        private const val MAX_CONSECUTIVE_WRITE_FAILURES = 5
+        private const val WRITE_ERROR_BACKOFF_MS = 100L
+        private const val WRITE_CALLBACK_TIMEOUT_MS = 2_500L
 
         fun makeSessionId(): Long = Random.nextLong(1L, 0x1_0000_0000L)
 

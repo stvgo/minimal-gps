@@ -151,7 +151,13 @@ class InMemoryOfflineMapSceneIndex(roads: List<OfflineMapRoad>, buildings: List<
 
         data class BuildingCandidate(val building: OfflineMapBuilding, val visualScore: Double, val areaM2: Double)
         val buildingCandidates = indexedBuildings
-            .filter { (building, bounds) -> bounds.intersects(origin, radius) && polygonIntersects(building.points, origin, radius) }
+            .filter { (building, bounds) ->
+                building.points.size >= 3 &&
+                    building.points.first() != building.points.last() &&
+                    building.points.all { withinBleDelta(it, origin) } &&
+                    bounds.intersects(origin, radius) &&
+                    polygonIntersects(building.points, origin, radius)
+            }
             .map { (building, _) ->
                 val distance = minimumDistanceM(building.points, origin)
                 val area = polygonAreaM2(building.points, origin)
@@ -175,6 +181,86 @@ class InMemoryOfflineMapSceneIndex(roads: List<OfflineMapRoad>, buildings: List<
     }
 
     companion object {
+        // BLE v1 MapScene enforces ±100,000 E6 delta from view_origin. Clipping
+        // long road segments to ±90,000 E6 leaves all nearby segments untouched
+        // while preventing 15–50 km Overpass ways from failing encoding.
+        private const val BLE_MAX_COORDINATE_DELTA_E6 = 100_000L
+        private const val ROAD_CLIP_DELTA_E6 = 90_000L
+
+        private fun withinBleDelta(point: OfflineMapPointE6, origin: OfflineMapPointE6): Boolean {
+            if (point.latitudeE6 < -90_000_000 || point.latitudeE6 > 90_000_000 ||
+                point.longitudeE6 < -180_000_000 || point.longitudeE6 > 180_000_000
+            ) {
+                return false
+            }
+            val dLat = point.latitudeE6.toLong() - origin.latitudeE6.toLong()
+            val dLon = point.longitudeE6.toLong() - origin.longitudeE6.toLong()
+            return kotlin.math.abs(dLat) <= BLE_MAX_COORDINATE_DELTA_E6 &&
+                kotlin.math.abs(dLon) <= BLE_MAX_COORDINATE_DELTA_E6
+        }
+
+        private fun clipSegmentToBleBox(
+            start: OfflineMapPointE6,
+            end: OfflineMapPointE6,
+            origin: OfflineMapPointE6,
+        ): Pair<OfflineMapPointE6, OfflineMapPointE6>? {
+            val minLat = maxOf(-90_000_000L, origin.latitudeE6.toLong() - ROAD_CLIP_DELTA_E6)
+            val maxLat = minOf(90_000_000L, origin.latitudeE6.toLong() + ROAD_CLIP_DELTA_E6)
+            val minLon = maxOf(-180_000_000L, origin.longitudeE6.toLong() - ROAD_CLIP_DELTA_E6)
+            val maxLon = minOf(180_000_000L, origin.longitudeE6.toLong() + ROAD_CLIP_DELTA_E6)
+
+            fun inBox(pt: OfflineMapPointE6): Boolean =
+                pt.latitudeE6.toLong() in minLat..maxLat && pt.longitudeE6.toLong() in minLon..maxLon
+
+            if (inBox(start) && inBox(end)) {
+                return if (start == end) null else start to end
+            }
+
+            val y0 = start.latitudeE6.toDouble()
+            val x0 = start.longitudeE6.toDouble()
+            val dy = end.latitudeE6.toDouble() - y0
+            val dx = end.longitudeE6.toDouble() - x0
+            var t0 = 0.0
+            var t1 = 1.0
+            val edges = arrayOf(
+                -dx to (x0 - minLon.toDouble()),
+                dx to (maxLon.toDouble() - x0),
+                -dy to (y0 - minLat.toDouble()),
+                dy to (maxLat.toDouble() - y0),
+            )
+            for ((p, q) in edges) {
+                if (p == 0.0) {
+                    if (q < 0.0) return null
+                } else {
+                    val r = q / p
+                    if (p < 0.0) {
+                        if (r > t1) return null
+                        if (r > t0) t0 = r
+                    } else {
+                        if (r < t0) return null
+                        if (r < t1) t1 = r
+                    }
+                }
+            }
+            val c0 = if (t0 <= 0.0) {
+                start
+            } else {
+                OfflineMapPointE6(
+                    latitudeE6 = kotlin.math.round(y0 + t0 * dy).toLong().coerceIn(minLat, maxLat).toInt(),
+                    longitudeE6 = kotlin.math.round(x0 + t0 * dx).toLong().coerceIn(minLon, maxLon).toInt(),
+                )
+            }
+            val c1 = if (t1 >= 1.0) {
+                end
+            } else {
+                OfflineMapPointE6(
+                    latitudeE6 = kotlin.math.round(y0 + t1 * dy).toLong().coerceIn(minLat, maxLat).toInt(),
+                    longitudeE6 = kotlin.math.round(x0 + t1 * dx).toLong().coerceIn(minLon, maxLon).toInt(),
+                )
+            }
+            return if (c0 == c1) null else c0 to c1
+        }
+
         private fun clippedRuns(road: OfflineMapRoad, origin: OfflineMapPointE6, radiusM: Double): List<OfflineMapRoad> {
             if (road.points.size < 2) return emptyList()
             val result = ArrayList<OfflineMapRoad>()
@@ -182,9 +268,22 @@ class InMemoryOfflineMapSceneIndex(roads: List<OfflineMapRoad>, buildings: List<
             for (index in 1 until road.points.size) {
                 val start = road.points[index - 1]
                 val end = road.points[index]
-                if (segmentDistanceM(origin, start, end) <= radiusM) {
-                    if (run.isEmpty()) run += start
-                    if (run.last() != end) run += end
+                val clipped = if (segmentDistanceM(origin, start, end) <= radiusM) {
+                    clipSegmentToBleBox(start, end, origin)
+                } else {
+                    null
+                }
+                if (clipped != null) {
+                    val (cStart, cEnd) = clipped
+                    if (run.lastOrNull() == cStart) {
+                        run += cEnd
+                    } else {
+                        if (run.size >= 2) result += road.copy(points = run)
+                        run = ArrayList<OfflineMapPointE6>().apply {
+                            add(cStart)
+                            add(cEnd)
+                        }
+                    }
                 } else {
                     if (run.size >= 2) result += road.copy(points = run)
                     run = ArrayList()

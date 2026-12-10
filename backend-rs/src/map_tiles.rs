@@ -29,6 +29,11 @@ const MAXIMUM_WEB_MERCATOR_LAT: f64 = 85.051_128_78;
 const MAXIMUM_FEATURES_PER_TILE: usize = 11_500;
 const MAXIMUM_POINTS_PER_TILE: usize = 110_000;
 const MAXIMUM_POINTS_PER_FEATURE: usize = 2_048;
+/// Margin beyond each tile's GCJ-02 bounding box (in microdegrees) used to clip
+/// road polylines so long Overpass ways never violate the BLE MapScene ±100,000 E6
+/// coordinate delta limit relative to a rider's view origin.
+const ROAD_CLIP_MARGIN_E6: i32 = 25_000;
+const BUILDING_CLIP_MARGIN_E6: i32 = 40_000;
 const MAXIMUM_TILE_BYTES: usize = 8 * 1024 * 1024;
 const MAXIMUM_RANGE_BYTES: usize = 8 * 1024 * 1024;
 const MAXIMUM_DOWNLOAD_TILES: u64 = 38_000;
@@ -1312,7 +1317,149 @@ fn mvt_xy_to_wgs84(tile_x: u32, tile_y: u32, extent: f64, lx: f64, ly: f64) -> (
     (lon, lat)
 }
 
-fn project_lonlat_pairs_e6(
+fn tile_clip_bounds_e6(bbox_wgs84: [f64; 4], margin_e6: i32) -> [i32; 4] {
+    let [west, south, east, north] = bbox_wgs84;
+    let corners = [
+        wgs84_to_gcj02(west, south),
+        wgs84_to_gcj02(west, north),
+        wgs84_to_gcj02(east, south),
+        wgs84_to_gcj02(east, north),
+    ];
+    let mut min_lat = i32::MAX;
+    let mut max_lat = i32::MIN;
+    let mut min_lon = i32::MAX;
+    let mut max_lon = i32::MIN;
+    for (lon, lat) in corners {
+        let lat_e6 = (lat * 1_000_000.0)
+            .round()
+            .clamp(-90_000_000.0, 90_000_000.0) as i32;
+        let lon_e6 = (lon * 1_000_000.0)
+            .round()
+            .clamp(-180_000_000.0, 180_000_000.0) as i32;
+        min_lat = min_lat.min(lat_e6);
+        max_lat = max_lat.max(lat_e6);
+        min_lon = min_lon.min(lon_e6);
+        max_lon = max_lon.max(lon_e6);
+    }
+    [
+        min_lat.saturating_sub(margin_e6).max(-90_000_000),
+        max_lat.saturating_add(margin_e6).min(90_000_000),
+        min_lon.saturating_sub(margin_e6).max(-180_000_000),
+        max_lon.saturating_add(margin_e6).min(180_000_000),
+    ]
+}
+
+fn point_in_bounds_e6(pt: [i32; 2], bounds: [i32; 4]) -> bool {
+    pt[0] >= bounds[0] && pt[0] <= bounds[1] && pt[1] >= bounds[2] && pt[1] <= bounds[3]
+}
+
+fn clip_segment_to_bounds_e6(
+    p0: [i32; 2],
+    p1: [i32; 2],
+    bounds: [i32; 4],
+) -> Option<([i32; 2], [i32; 2])> {
+    if point_in_bounds_e6(p0, bounds) && point_in_bounds_e6(p1, bounds) {
+        return Some((p0, p1));
+    }
+
+    let [min_lat, max_lat, min_lon, max_lon] = bounds;
+    let y0 = p0[0] as f64;
+    let x0 = p0[1] as f64;
+    let dy = (p1[0] as f64) - y0;
+    let dx = (p1[1] as f64) - x0;
+
+    let mut t0 = 0.0_f64;
+    let mut t1 = 1.0_f64;
+
+    let edges = [
+        (-dx, x0 - (min_lon as f64)),
+        (dx, (max_lon as f64) - x0),
+        (-dy, y0 - (min_lat as f64)),
+        (dy, (max_lat as f64) - y0),
+    ];
+
+    for (p, q) in edges {
+        if p == 0.0 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+
+    let c0 = if t0 <= 0.0 {
+        p0
+    } else {
+        [
+            (y0 + t0 * dy).round().clamp(min_lat as f64, max_lat as f64) as i32,
+            (x0 + t0 * dx).round().clamp(min_lon as f64, max_lon as f64) as i32,
+        ]
+    };
+    let c1 = if t1 >= 1.0 {
+        p1
+    } else {
+        [
+            (y0 + t1 * dy).round().clamp(min_lat as f64, max_lat as f64) as i32,
+            (x0 + t1 * dx).round().clamp(min_lon as f64, max_lon as f64) as i32,
+        ]
+    };
+
+    if c0 == c1 {
+        return None;
+    }
+    Some((c0, c1))
+}
+
+fn clip_polyline_to_bounds_e6(pts: &[[i32; 2]], bounds: [i32; 4]) -> Vec<Vec<[i32; 2]>> {
+    if pts.len() < 2 {
+        return Vec::new();
+    }
+    let mut runs: Vec<Vec<[i32; 2]>> = Vec::new();
+    let mut current: Vec<[i32; 2]> = Vec::new();
+
+    for seg in pts.windows(2) {
+        if let Some((c0, c1)) = clip_segment_to_bounds_e6(seg[0], seg[1], bounds) {
+            if current.last() == Some(&c0) {
+                current.push(c1);
+            } else {
+                if current.len() >= 2 {
+                    runs.push(std::mem::take(&mut current));
+                } else {
+                    current.clear();
+                }
+                current.push(c0);
+                current.push(c1);
+            }
+        } else if current.len() >= 2 {
+            runs.push(std::mem::take(&mut current));
+        } else {
+            current.clear();
+        }
+    }
+
+    if current.len() >= 2 {
+        runs.push(current);
+    }
+    runs
+}
+
+fn project_lonlat_pairs_e6_raw(
     coords: impl Iterator<Item = (f64, f64)>,
     is_polygon: bool,
 ) -> Vec<[i32; 2]> {
@@ -1338,6 +1485,10 @@ fn project_lonlat_pairs_e6(
             pts.pop();
         }
     }
+    pts
+}
+
+fn finalize_feature_points(mut pts: Vec<[i32; 2]>, is_polygon: bool) -> Vec<[i32; 2]> {
     if pts.len() > MAXIMUM_POINTS_PER_FEATURE {
         pts = downsample_preserving_ends(&pts, MAXIMUM_POINTS_PER_FEATURE);
         if is_polygon {
@@ -1349,8 +1500,20 @@ fn project_lonlat_pairs_e6(
     pts
 }
 
+fn project_lonlat_pairs_e6(
+    coords: impl Iterator<Item = (f64, f64)>,
+    is_polygon: bool,
+) -> Vec<[i32; 2]> {
+    let pts = project_lonlat_pairs_e6_raw(coords, is_polygon);
+    finalize_feature_points(pts, is_polygon)
+}
+
 fn project_geometry_e6(geometry: &[OverpassNode], is_polygon: bool) -> Vec<[i32; 2]> {
     project_lonlat_pairs_e6(geometry.iter().map(|n| (n.lon, n.lat)), is_polygon)
+}
+
+fn project_geometry_e6_raw(geometry: &[OverpassNode], is_polygon: bool) -> Vec<[i32; 2]> {
+    project_lonlat_pairs_e6_raw(geometry.iter().map(|n| (n.lon, n.lat)), is_polygon)
 }
 
 fn downsample_preserving_ends(pts: &[[i32; 2]], max_len: usize) -> Vec<[i32; 2]> {
@@ -1379,6 +1542,8 @@ pub fn transform_mvt_tile(
 ) -> Result<serde_json::Value, MapServiceError> {
     let mut roads: Vec<MapRoadFeature> = Vec::new();
     let mut buildings: Vec<MapBuildingFeature> = Vec::new();
+    let road_clip_bounds = tile_clip_bounds_e6(bbox_wgs84, ROAD_CLIP_MARGIN_E6);
+    let building_clip_bounds = tile_clip_bounds_e6(bbox_wgs84, BUILDING_CLIP_MARGIN_E6);
 
     if let Some(raw) = data {
         if raw.len() > MAXIMUM_TILE_BYTES {
@@ -1408,7 +1573,7 @@ pub fn transform_mvt_tile(
                 MapServiceError::upstream("invalid road geometry in vector tile")
             })?;
 
-            for feat in features {
+            'road_loop: for feat in features {
                 let Some(props) = feat.properties.as_ref() else {
                     continue;
                 };
@@ -1417,49 +1582,43 @@ pub fn transform_mvt_tile(
                     continue;
                 }
                 let class = map_road_class(detail);
-                match feat.geometry {
-                    Geometry::LineString(ls) => {
-                        let pts = project_lonlat_pairs_e6(
-                            ls.0.iter().map(|c| mvt_xy_to_wgs84(x, y, extent, c.x as f64, c.y as f64)),
-                            false,
-                        );
-                        if pts.len() >= 2 {
-                            if roads.len() + buildings.len() >= MAXIMUM_FEATURES_PER_TILE
-                                || total_points + pts.len() > MAXIMUM_POINTS_PER_TILE
-                            {
-                                break;
-                            }
-                            total_points += pts.len();
-                            roads.push(MapRoadFeature {
-                                osm_way_id: None,
-                                road_class: class,
-                                points_e6: pts,
-                            });
-                        }
-                    }
-                    Geometry::MultiLineString(mls) => {
-                        for ls in mls.0 {
-                            let pts = project_lonlat_pairs_e6(
-                                ls.0.iter().map(|c| mvt_xy_to_wgs84(x, y, extent, c.x as f64, c.y as f64)),
+                let raw_lines: Vec<Vec<[i32; 2]>> = match feat.geometry {
+                    Geometry::LineString(ls) => vec![project_lonlat_pairs_e6_raw(
+                        ls.0.iter()
+                            .map(|c| mvt_xy_to_wgs84(x, y, extent, c.x as f64, c.y as f64)),
+                        false,
+                    )],
+                    Geometry::MultiLineString(mls) => mls
+                        .0
+                        .into_iter()
+                        .map(|ls| {
+                            project_lonlat_pairs_e6_raw(
+                                ls.0.iter()
+                                    .map(|c| mvt_xy_to_wgs84(x, y, extent, c.x as f64, c.y as f64)),
                                 false,
-                            );
-                            if pts.len() < 2 {
-                                continue;
-                            }
-                            if roads.len() + buildings.len() >= MAXIMUM_FEATURES_PER_TILE
-                                || total_points + pts.len() > MAXIMUM_POINTS_PER_TILE
-                            {
-                                break;
-                            }
-                            total_points += pts.len();
-                            roads.push(MapRoadFeature {
-                                osm_way_id: None,
-                                road_class: class,
-                                points_e6: pts,
-                            });
+                            )
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                for raw_pts in raw_lines {
+                    for clipped in clip_polyline_to_bounds_e6(&raw_pts, road_clip_bounds) {
+                        let pts = finalize_feature_points(clipped, false);
+                        if pts.len() < 2 {
+                            continue;
                         }
+                        if roads.len() + buildings.len() >= MAXIMUM_FEATURES_PER_TILE
+                            || total_points + pts.len() > MAXIMUM_POINTS_PER_TILE
+                        {
+                            break 'road_loop;
+                        }
+                        total_points += pts.len();
+                        roads.push(MapRoadFeature {
+                            osm_way_id: None,
+                            road_class: class,
+                            points_e6: pts,
+                        });
                     }
-                    _ => {}
                 }
             }
         }
@@ -1515,7 +1674,12 @@ pub fn transform_mvt_tile(
                 };
 
                 for pts in rings {
-                    if pts.len() < 3 || pts.first() == pts.last() {
+                    if pts.len() < 3
+                        || pts.first() == pts.last()
+                        || !pts
+                            .iter()
+                            .all(|p| point_in_bounds_e6(*p, building_clip_bounds))
+                    {
                         continue;
                     }
                     let distinct_count = pts.iter().collect::<HashSet<_>>().len();
@@ -1566,27 +1730,32 @@ fn transform_overpass_elements(
     let mut roads: Vec<MapRoadFeature> = Vec::new();
     let mut buildings: Vec<MapBuildingFeature> = Vec::new();
     let mut total_points: usize = 0;
+    let road_clip_bounds = tile_clip_bounds_e6(bbox_wgs84, ROAD_CLIP_MARGIN_E6);
+    let building_clip_bounds = tile_clip_bounds_e6(bbox_wgs84, BUILDING_CLIP_MARGIN_E6);
 
-    for el in elements {
+    'overpass_roads: for el in elements {
         if el.element_type != "way" || el.geometry.is_empty() {
             continue;
         }
         if let Some(highway) = el.tags.get("highway") {
-            let pts = project_geometry_e6(&el.geometry, false);
-            if pts.len() < 2 {
-                continue;
+            let raw_pts = project_geometry_e6_raw(&el.geometry, false);
+            for clipped in clip_polyline_to_bounds_e6(&raw_pts, road_clip_bounds) {
+                let pts = finalize_feature_points(clipped, false);
+                if pts.len() < 2 {
+                    continue;
+                }
+                if roads.len() + buildings.len() >= MAXIMUM_FEATURES_PER_TILE
+                    || total_points + pts.len() > MAXIMUM_POINTS_PER_TILE
+                {
+                    break 'overpass_roads;
+                }
+                total_points += pts.len();
+                roads.push(MapRoadFeature {
+                    osm_way_id: el.id,
+                    road_class: map_road_class(highway),
+                    points_e6: pts,
+                });
             }
-            if roads.len() + buildings.len() >= MAXIMUM_FEATURES_PER_TILE
-                || total_points + pts.len() > MAXIMUM_POINTS_PER_TILE
-            {
-                break;
-            }
-            total_points += pts.len();
-            roads.push(MapRoadFeature {
-                osm_way_id: el.id,
-                road_class: map_road_class(highway),
-                points_e6: pts,
-            });
         }
     }
 
@@ -1598,7 +1767,12 @@ fn transform_overpass_elements(
             continue;
         }
         let pts = project_geometry_e6(&el.geometry, true);
-        if pts.len() < 3 || pts.first() == pts.last() {
+        if pts.len() < 3
+            || pts.first() == pts.last()
+            || !pts
+                .iter()
+                .all(|p| point_in_bounds_e6(*p, building_clip_bounds))
+        {
             continue;
         }
         let distinct_count = pts.iter().collect::<HashSet<_>>().len();
@@ -2105,6 +2279,58 @@ mod tests {
         assert_ne!(b_pts.first(), b_pts.last());
         assert_eq!(doc["buildings"][0]["class"], "generic");
         assert_eq!(doc["buildings"][0]["name"], "Centro");
+    }
+
+    #[test]
+    fn overpass_transform_clips_long_highways_and_rejects_oversized_buildings() {
+        let bbox = [-74.06, 4.67, -74.05, 4.68];
+        let elements = vec![
+            OverpassElement {
+                element_type: "way".into(),
+                id: Some(501),
+                tags: HashMap::from([("highway".into(), "motorway".into())]),
+                geometry: vec![
+                    // 40+ km highway crossing straight through the tile.
+                    OverpassNode { lat: 4.45, lon: -74.055 },
+                    OverpassNode { lat: 4.675, lon: -74.055 },
+                    OverpassNode { lat: 4.95, lon: -74.055 },
+                ],
+            },
+            OverpassElement {
+                element_type: "way".into(),
+                id: Some(602),
+                tags: HashMap::from([("building".into(), "yes".into())]),
+                geometry: vec![
+                    OverpassNode { lat: 4.675, lon: -74.055 },
+                    OverpassNode { lat: 4.675, lon: -74.250 },
+                    OverpassNode { lat: 4.850, lon: -74.250 },
+                    OverpassNode { lat: 4.675, lon: -74.055 },
+                ],
+            },
+        ];
+
+        let doc = transform_overpass_elements(
+            9643,
+            15956,
+            bbox,
+            "2026-11-28T19:48:00Z",
+            &elements,
+        );
+
+        let roads = doc["roads"].as_array().unwrap();
+        assert_eq!(roads.len(), 1);
+        let pts = roads[0]["points_e6"].as_array().unwrap();
+        assert!(pts.len() >= 2);
+        let bounds = tile_clip_bounds_e6(bbox, ROAD_CLIP_MARGIN_E6);
+        for pt in pts {
+            let lat_e6 = pt[0].as_i64().unwrap() as i32;
+            let lon_e6 = pt[1].as_i64().unwrap() as i32;
+            assert!(
+                point_in_bounds_e6([lat_e6, lon_e6], bounds),
+                "clipped highway point [{lat_e6}, {lon_e6}] outside bounds {bounds:?}"
+            );
+        }
+        assert!(doc["buildings"].as_array().unwrap().is_empty());
     }
 
     #[test]

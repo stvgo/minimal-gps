@@ -215,6 +215,42 @@ final class OfflineMapSceneTests: XCTestCase {
         XCTAssertLessThanOrEqual(window.buildings.count, 16)
     }
 
+    func testLongHighwaySegmentsAreClippedWithinBleDeltaLimitAndEncodeCleanly() throws {
+        let origin = OfflineMapPointE6(latitudeE6: 6_210_000, longitudeE6: -75_570_000)
+        let longHighway = OfflineMapRoad(
+            osmWayID: 101,
+            roadClass: "motorway",
+            points: [
+                OfflineMapPointE6(latitudeE6: origin.latitudeE6 - 200_000, longitudeE6: origin.longitudeE6),
+                OfflineMapPointE6(latitudeE6: origin.latitudeE6 + 200_000, longitudeE6: origin.longitudeE6),
+            ]
+        )
+        let oversizedBuilding = OfflineMapBuilding(
+            osmWayID: 202,
+            name: "giant",
+            buildingClass: "generic",
+            points: [
+                OfflineMapPointE6(latitudeE6: origin.latitudeE6 + 100, longitudeE6: origin.longitudeE6 + 100),
+                OfflineMapPointE6(latitudeE6: origin.latitudeE6 + 100, longitudeE6: origin.longitudeE6 + 150_000),
+                OfflineMapPointE6(latitudeE6: origin.latitudeE6 + 150_000, longitudeE6: origin.longitudeE6 + 150_000),
+            ]
+        )
+        let document = makeDocument(origin: origin, roads: [longHighway], buildings: [oversizedBuilding])
+        let window = InMemoryOfflineMapSceneIndex(document: document).query(
+            around: origin,
+            radiusM: 500,
+            revision: 9
+        )
+        XCTAssertEqual(window.roads.count, 1)
+        XCTAssertTrue(window.roads[0].points.allSatisfy {
+            abs(Int64($0.latitudeE6) - Int64(origin.latitudeE6)) <= 100_000 &&
+                abs(Int64($0.longitudeE6) - Int64(origin.longitudeE6)) <= 100_000
+        })
+        XCTAssertTrue(window.buildings.isEmpty)
+        let frames = try MotoBLEProtocolCodec(maximumFrameSize: 182).encodeMapScene(window.makeBLEInput())
+        XCTAssertFalse(frames.isEmpty)
+    }
+
     private func loadDocument() throws -> OfflineMapSceneDocument {
         guard let url = Bundle(for: Self.self).url(
             forResource: "jinan_map_scene_sample",

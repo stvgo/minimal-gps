@@ -1,8 +1,15 @@
+import MotoNavigationCore
 import SwiftUI
 
 enum MotoScreen: Hashable {
     case routePreview
     case activeNavigation
+}
+
+private struct FavoriteEditorTarget: Identifiable {
+    let id = UUID()
+    let place: PlaceSearchResult?
+    let existing: FavoriteAddress?
 }
 
 /// One primary flow: destination → route → ride. Device management is secondary.
@@ -16,6 +23,10 @@ struct ContentView: View {
     @State private var showsMapDownloads = false
     @State private var showsDataUse = false
     @State private var showsGatewaySettings = false
+    @State private var showsAddFavoritePicker = false
+    @State private var favoriteEditorTarget: FavoriteEditorTarget?
+    @State private var showsSignInForFavoriteAlert = false
+    @State private var showsSignOutAlert = false
 
     var body: some View {
         NavigationStack(path: navigationPath) {
@@ -46,6 +57,28 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showsDataUse) { DataUseView() }
         .sheet(isPresented: $showsGatewaySettings) { GatewaySettingsView(model: model) }
+        .sheet(isPresented: $showsAddFavoritePicker) {
+            AddFavoritePickerSheet(model: model)
+        }
+        .sheet(item: $favoriteEditorTarget) { target in
+            SaveFavoriteSheet(model: model, place: target.place, existing: target.existing)
+        }
+        .alert("Guarda tus favoritas", isPresented: $showsSignInForFavoriteAlert) {
+            Button("Continuar con Google") {
+                Task { await model.signInWithGoogle() }
+            }
+            Button("Ahora no", role: .cancel) {}
+        } message: {
+            Text("Inicia sesión con Google para guardar direcciones favoritas en tu cuenta y conservarlas aunque reinstales la app.")
+        }
+        .alert("Cerrar sesión", isPresented: $showsSignOutAlert) {
+            Button("Cerrar sesión", role: .destructive) {
+                model.signOut()
+            }
+            Button("Cancelar", role: .cancel) {}
+        } message: {
+            Text("Tus direcciones favoritas seguirán guardadas en tu cuenta para cuando vuelvas a iniciar sesión.")
+        }
     }
 
     // Derive the stack from the session instead of synchronizing two mutable
@@ -85,6 +118,7 @@ struct ContentView: View {
             if !model.destinationQuery.isEmpty {
                 searchResultsSection
             } else {
+                favoritesSection
                 if model.recentPlaces.isEmpty {
                     Section {
                         ContentUnavailableView {
@@ -109,7 +143,8 @@ struct ContentView: View {
                 } footer: {
                     Text("Al conectar la pantalla, las indicaciones se sincronizan automáticamente.")
                 }
-                Section {
+                Section("Cuenta y Ajustes") {
+                    accountRow
                     Button { showsGatewaySettings = true } label: {
                         Label("Ajustes de Servidor", systemImage: "network")
                             .foregroundStyle(Color.primary)
@@ -216,6 +251,179 @@ struct ContentView: View {
         }
     }
 
+    private var favoritesSection: some View {
+        Section {
+            if !model.isSignedIn {
+                VStack(alignment: .leading, spacing: 10) {
+                    Label {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Guarda tus direcciones favoritas")
+                                .font(.headline)
+                            Text("Inicia sesión con Google para conservar Casa, Trabajo y tus destinos aunque reinstales la app.")
+                                .font(.subheadline)
+                                .foregroundStyle(Color.secondary)
+                        }
+                    } icon: {
+                        Image(systemName: "star.fill")
+                            .foregroundStyle(.yellow)
+                    }
+                    if let failure = model.authFailure {
+                        Text(failure)
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+                    Button {
+                        Task { await model.signInWithGoogle() }
+                    } label: {
+                        HStack {
+                            if model.isAuthenticating {
+                                ProgressView().tint(.white)
+                                Text("Conectando con Google…")
+                            } else {
+                                Text("Continuar con Google")
+                            }
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(model.isAuthenticating || !model.isGatewayConfigured)
+                    .accessibilityIdentifier("google-login-button")
+                }
+                .padding(.vertical, 6)
+            } else if model.isLoadingFavorites && model.favoriteAddresses.isEmpty {
+                HStack(spacing: 12) {
+                    ProgressView()
+                    Text("Cargando favoritas…").foregroundStyle(Color.secondary)
+                }
+                .padding(.vertical, 6)
+            } else if model.favoriteAddresses.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Sin direcciones favoritas")
+                        .font(.subheadline.weight(.medium))
+                    Text("Toca + Agregar o guarda cualquier destino con ★ desde la vista de ruta.")
+                        .font(.subheadline)
+                        .foregroundStyle(Color.secondary)
+                }
+                .padding(.vertical, 6)
+            } else {
+                ForEach(model.favoriteAddresses) { fav in
+                    HStack(spacing: 12) {
+                        Button {
+                            searchFocused = false
+                            model.selectFavorite(fav)
+                        } label: {
+                            HStack(spacing: 14) {
+                                Image(systemName: FavoriteIconHelper.systemImage(for: fav.icon))
+                                    .font(.title3)
+                                    .foregroundStyle(FavoriteIconHelper.tintColor(for: fav.icon))
+                                    .frame(width: 28)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(fav.label)
+                                        .font(.body.weight(.medium))
+                                        .foregroundStyle(Color.primary)
+                                    let areaOrAddress = fav.displayArea.isEmpty ? fav.address : fav.displayArea
+                                    let subtitle = [
+                                        fav.placeName == fav.label ? "" : fav.placeName,
+                                        areaOrAddress,
+                                    ]
+                                    .filter { !$0.isEmpty }
+                                    .joined(separator: " · ")
+                                    Text(subtitle.isEmpty ? "Ver ruta" : subtitle)
+                                        .font(.subheadline)
+                                        .foregroundStyle(Color.secondary)
+                                        .lineLimit(2)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            favoriteEditorTarget = FavoriteEditorTarget(place: nil, existing: fav)
+                        } label: {
+                            Image(systemName: "pencil")
+                                .font(.subheadline)
+                                .foregroundStyle(Color.secondary)
+                                .frame(minWidth: 32, minHeight: 36)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Editar \(fav.label)")
+                    }
+                    .padding(.vertical, 4)
+                    .swipeActions(edge: .trailing) {
+                        Button(role: .destructive) {
+                            Task { try? await model.deleteFavorite(id: fav.id) }
+                        } label: {
+                            Label("Eliminar", systemImage: "trash")
+                        }
+                    }
+                }
+            }
+        } header: {
+            HStack {
+                Text("Direcciones favoritas")
+                Spacer()
+                if model.isSignedIn {
+                    Button("+ Agregar") {
+                        showsAddFavoritePicker = true
+                    }
+                    .textCase(nil)
+                    .accessibilityIdentifier("add-favorite-button")
+                }
+            }
+        } footer: {
+            if let failure = model.favoritesFailure {
+                Text(failure)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var accountRow: some View {
+        if model.isSignedIn, let user = model.currentUser {
+            Button {
+                showsSignOutAlert = true
+            } label: {
+                HStack(spacing: 14) {
+                    Image(systemName: "person.crop.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(.blue)
+                        .frame(width: 24)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(user.name).foregroundStyle(Color.primary)
+                        Text(user.email).font(.subheadline).foregroundStyle(Color.secondary)
+                    }
+                    Spacer()
+                    Text("Cerrar sesión")
+                        .font(.subheadline)
+                        .foregroundStyle(.red)
+                }
+                .padding(.vertical, 4)
+            }
+        } else {
+            Button {
+                Task { await model.signInWithGoogle() }
+            } label: {
+                Label {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(model.isAuthenticating ? "Conectando con Google…" : "Iniciar sesión con Google")
+                            .foregroundStyle(Color.primary)
+                        Text("Sincroniza favoritas y rutas aprendidas")
+                            .font(.subheadline)
+                            .foregroundStyle(Color.secondary)
+                    }
+                } icon: {
+                    Image(systemName: "person.crop.circle").foregroundStyle(.blue)
+                }
+                .padding(.vertical, 4)
+            }
+            .disabled(model.isAuthenticating || !model.isGatewayConfigured)
+        }
+    }
+
     private var recentPlacesSection: some View {
         Section {
             ForEach(Array(model.recentPlaces.enumerated()), id: \.offset) { index, place in
@@ -305,17 +513,36 @@ struct ContentView: View {
     private var routePreviewScreen: some View {
         List {
             if let place = model.selectedPlace {
+                let matchingFav = model.favoriteMatching(place)
                 Section {
-                    Label {
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(place.name).font(.headline)
-                            Text(placeSubtitle(place))
-                                .font(.subheadline)
-                                .foregroundStyle(Color.secondary)
+                    HStack(spacing: 12) {
+                        Label {
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text(matchingFav?.label ?? place.name).font(.headline)
+                                Text(placeSubtitle(place))
+                                    .font(.subheadline)
+                                    .foregroundStyle(Color.secondary)
+                            }
+                            .fixedSize(horizontal: false, vertical: true)
+                        } icon: {
+                            Image(systemName: "mappin.circle.fill").foregroundStyle(.red)
                         }
-                        .fixedSize(horizontal: false, vertical: true)
-                    } icon: {
-                        Image(systemName: "mappin.circle.fill").foregroundStyle(.red)
+                        Spacer(minLength: 8)
+                        Button {
+                            if model.isSignedIn {
+                                favoriteEditorTarget = FavoriteEditorTarget(place: place, existing: matchingFav)
+                            } else {
+                                showsSignInForFavoriteAlert = true
+                            }
+                        } label: {
+                            Image(systemName: matchingFav != nil ? "star.fill" : "star")
+                                .font(.title3)
+                                .foregroundStyle(matchingFav != nil ? Color.yellow : Color.secondary)
+                                .frame(minWidth: 36, minHeight: 36)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel(matchingFav != nil ? "Editar favorita" : "Guardar en favoritas")
+                        .accessibilityIdentifier("toggle-favorite-button")
                     }
                     .padding(.vertical, 5)
                 } header: {

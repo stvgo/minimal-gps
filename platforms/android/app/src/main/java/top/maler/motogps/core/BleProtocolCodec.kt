@@ -40,8 +40,10 @@ data class BleNavigationSnapshotInput(
         fun from(state: NavCoreSnapshot, routeToken: Long): BleNavigationSnapshotInput {
             val heading = state.headingDeg
             val headingCdeg = if (heading.isFinite()) {
-                val normalized = (heading % 360) + if (heading < 0) 360 else 0
-                (normalized * 100).roundToLong().coerceIn(0, 65_535).toInt()
+                val rem = heading % 360.0
+                val normalized = if (rem < 0.0) rem + 360.0 else rem
+                val rounded = (normalized * 100.0).roundToLong()
+                (((rounded % 36_000L) + 36_000L) % 36_000L).toInt()
             } else {
                 0
             }
@@ -71,7 +73,7 @@ data class BleNavigationSnapshotInput(
                 headingCentiDegrees = headingCdeg,
                 accuracyDecimeters = clampedUInt16(state.horizontalAccuracyM * 10),
                 crossTrackDecimeters = clampedUInt16(state.crossTrackDistanceM * 10),
-                roundaboutExit = state.roundaboutExit,
+                roundaboutExit = state.roundaboutExit.coerceIn(0, 32),
                 roadName = state.roadName,
                 instructionText = state.instructionText,
             )

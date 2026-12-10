@@ -126,11 +126,40 @@ std::uint8_t U8(jlong value) {
   return static_cast<std::uint8_t>(std::clamp<jlong>(value, 0, UINT8_MAX));
 }
 
-std::int32_t CoordinateE6(double value) {
-  constexpr double minimum = static_cast<double>(INT32_MIN);
-  constexpr double maximum = static_cast<double>(INT32_MAX);
+std::int32_t LatitudeE6(double value) {
   if (!std::isfinite(value)) return 0;
-  return static_cast<std::int32_t>(std::clamp(std::round(value * 1'000'000.0), minimum, maximum));
+  return static_cast<std::int32_t>(
+      std::clamp(std::round(value * 1'000'000.0), -90'000'000.0, 90'000'000.0));
+}
+
+std::int32_t LongitudeE6(double value) {
+  if (!std::isfinite(value)) return 0;
+  return static_cast<std::int32_t>(
+      std::clamp(std::round(value * 1'000'000.0), -180'000'000.0, 180'000'000.0));
+}
+
+bool MapScenePointValid(const ble::GeoPointE6& point, const ble::GeoPointE6& origin) {
+  if (point.latitude_e6 < -90'000'000 || point.latitude_e6 > 90'000'000 ||
+      point.longitude_e6 < -180'000'000 || point.longitude_e6 > 180'000'000) {
+    return false;
+  }
+  const std::int64_t lat_delta =
+      static_cast<std::int64_t>(point.latitude_e6) - origin.latitude_e6;
+  const std::int64_t lon_delta =
+      static_cast<std::int64_t>(point.longitude_e6) - origin.longitude_e6;
+  return lat_delta >= -100'000 && lat_delta <= 100'000 &&
+         lon_delta >= -100'000 && lon_delta <= 100'000;
+}
+
+std::string Utf8Prefix(std::string bytes, std::size_t maximum_bytes) {
+  if (bytes.size() <= maximum_bytes) return bytes;
+  // Byte-sized UTF-8 lengths: trim on a code-point boundary so long UTF-8 road
+  // names, instructions, or titles cannot make the shared encoder reject an
+  // otherwise valid message.
+  std::size_t end = maximum_bytes;
+  while (end > 0 && (static_cast<unsigned char>(bytes[end]) & 0xC0U) == 0x80U) --end;
+  bytes.resize(end);
+  return bytes;
 }
 
 // ---------------------------------------------------------------------------
@@ -543,23 +572,17 @@ ble::NavigationSnapshot SnapshotFromInput(JNIEnv* env, jobjectArray names_array,
   snapshot.total_distance_m = U32(number(7));
   snapshot.speed_deci_kph = U16(number(8));
   snapshot.speed_limit_kph = U16(number(9));
-  snapshot.heading_cdeg = U16(number(10));
+  snapshot.heading_cdeg = static_cast<std::uint16_t>(U16(number(10)) % 36'000U);
   snapshot.accuracy_dm = U16(number(11));
   snapshot.cross_track_dm = U16(number(12));
-  snapshot.roundabout_exit = U8(number(13));
-  snapshot.road_name = Utf8(env, road_name);
-  snapshot.instruction = Utf8(env, instruction);
+  snapshot.roundabout_exit = std::min<std::uint8_t>(U8(number(13)), 32U);
+  if ((snapshot.flags & ble::NavigationHasRouteView) != 0U &&
+      (snapshot.route_token == 0U || snapshot.route_generation == 0U)) {
+    snapshot.flags = static_cast<std::uint16_t>(snapshot.flags & ~ble::NavigationHasRouteView);
+  }
+  snapshot.road_name = Utf8Prefix(Utf8(env, road_name), 63);
+  snapshot.instruction = Utf8Prefix(Utf8(env, instruction), 95);
   return snapshot;
-}
-
-std::string Utf8Prefix(std::string bytes, std::size_t maximum_bytes) {
-  if (bytes.size() <= maximum_bytes) return bytes;
-  // Byte-sized UTF-8 lengths: trim on a code-point boundary so a long Chinese
-  // title cannot make the shared decoder reject an otherwise valid MediaState.
-  std::size_t end = maximum_bytes;
-  while (end > 0 && (static_cast<unsigned char>(bytes[end]) & 0xC0U) == 0x80U) --end;
-  bytes.resize(end);
-  return bytes;
 }
 
 ble::MapRoadClass MapRoadClassFromName(std::string_view name) {
@@ -612,13 +635,54 @@ ble::MapScene MapSceneFromInput(JNIEnv* env, jlong revision, jint origin_lat_e6,
                                 jobjectArray building_classes, jintArray building_counts,
                                 jintArray building_points) {
   ble::MapScene scene;
-  scene.scene_revision = U32(revision);
-  scene.view_origin = {origin_lat_e6, origin_lon_e6};
-  scene.radius_m = U16(radius_m);
-  scene.roads = MapShapes<ble::MapRoadPolyline, ble::MapRoadClass>(
+  scene.scene_revision = std::max<std::uint32_t>(U32(revision), 1U);
+  scene.view_origin = {
+      std::clamp<std::int32_t>(origin_lat_e6, -90'000'000, 90'000'000),
+      std::clamp<std::int32_t>(origin_lon_e6, -180'000'000, 180'000'000)};
+  scene.radius_m = std::clamp<std::uint16_t>(U16(radius_m), 100U, 1'500U);
+
+  auto raw_roads = MapShapes<ble::MapRoadPolyline, ble::MapRoadClass>(
       env, road_classes, road_counts, road_points, &MapRoadClassFromName);
-  scene.buildings = MapShapes<ble::MapBuildingFootprint, ble::MapBuildingClass>(
+  std::size_t total_road_points = 0;
+  scene.roads.reserve(std::min(raw_roads.size(), ble::kMaxMapSceneRoads));
+  for (auto& road : raw_roads) {
+    if (scene.roads.size() >= ble::kMaxMapSceneRoads) break;
+    if (road.points.size() < 2 || road.points.size() > 255) continue;
+    bool all_valid = true;
+    for (const auto& pt : road.points) {
+      if (!MapScenePointValid(pt, scene.view_origin)) {
+        all_valid = false;
+        break;
+      }
+    }
+    if (!all_valid) continue;
+    if (total_road_points + road.points.size() > ble::kMaxMapSceneRoadPoints) continue;
+    total_road_points += road.points.size();
+    scene.roads.push_back(std::move(road));
+  }
+
+  auto raw_buildings = MapShapes<ble::MapBuildingFootprint, ble::MapBuildingClass>(
       env, building_classes, building_counts, building_points, &MapBuildingClassFromName);
+  std::size_t total_building_points = 0;
+  scene.buildings.reserve(std::min(raw_buildings.size(), ble::kMaxMapSceneBuildings));
+  for (auto& building : raw_buildings) {
+    if (scene.buildings.size() >= ble::kMaxMapSceneBuildings) break;
+    while (building.points.size() > 1 && building.points.front() == building.points.back()) {
+      building.points.pop_back();
+    }
+    if (building.points.size() < 3 || building.points.size() > 255) continue;
+    bool all_valid = true;
+    for (const auto& pt : building.points) {
+      if (!MapScenePointValid(pt, scene.view_origin)) {
+        all_valid = false;
+        break;
+      }
+    }
+    if (!all_valid) continue;
+    if (total_building_points + building.points.size() > ble::kMaxMapSceneBuildingPoints) continue;
+    total_building_points += building.points.size();
+    scene.buildings.push_back(std::move(building));
+  }
   return scene;
 }
 
@@ -964,19 +1028,21 @@ MOTO_JNI(jobjectArray, bleEncodeRouteGeometry)(JNIEnv* env, jclass, jlong handle
   auto* storage = Codec(handle);
   const auto points = Doubles(env, points_lat_lon);
   const std::string id = Utf8(env, route_id);
-  if (points.size() < 2 || id.empty()) {
+  const std::uint32_t generation = U32(route_generation);
+  const std::uint32_t token = ble::route_token(id);
+  if (points.size() < 2 || id.empty() || generation == 0U || token == 0U) {
     return FrameArray(env, {});
   }
   ble::RouteGeometry geometry;
-  geometry.route_token = ble::route_token(id);
-  geometry.route_generation = U32(route_generation);
+  geometry.route_token = token;
+  geometry.route_generation = generation;
   geometry.total_point_count =
       static_cast<std::uint16_t>(std::min<std::size_t>(points.size() / 2, ble::kMaxRoutePointsPerChunk));
-  geometry.view_origin = {CoordinateE6(origin_latitude), CoordinateE6(origin_longitude)};
+  geometry.view_origin = {LatitudeE6(origin_latitude), LongitudeE6(origin_longitude)};
   geometry.points.reserve(geometry.total_point_count);
   for (std::size_t index = 0; index < geometry.total_point_count; ++index) {
     geometry.points.push_back(
-        {CoordinateE6(points[index * 2]), CoordinateE6(points[index * 2 + 1])});
+        {LatitudeE6(points[index * 2]), LongitudeE6(points[index * 2 + 1])});
   }
   return EncodeMessage(env, storage, ble::Message{geometry}, 0);
 }
@@ -993,10 +1059,10 @@ MOTO_JNI(jbyteArray, bleEncodeRouteGeometryPayload)(JNIEnv* env, jclass, jlong h
   geometry.route_generation = U32(route_generation);
   geometry.total_point_count =
       static_cast<std::uint16_t>(std::min<std::size_t>(points.size() / 2, ble::kMaxRoutePointsPerChunk));
-  geometry.view_origin = {CoordinateE6(origin_latitude), CoordinateE6(origin_longitude)};
+  geometry.view_origin = {LatitudeE6(origin_latitude), LongitudeE6(origin_longitude)};
   for (std::size_t index = 0; index < geometry.total_point_count; ++index) {
     geometry.points.push_back(
-        {CoordinateE6(points[index * 2]), CoordinateE6(points[index * 2 + 1])});
+        {LatitudeE6(points[index * 2]), LongitudeE6(points[index * 2 + 1])});
   }
   const auto payload = ble::encode_message(ble::Message{geometry});
   if (!payload.ok()) {

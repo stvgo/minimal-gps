@@ -23,11 +23,22 @@ final class AppModel: ObservableObject {
     @Published private(set) var isPlanningRoutePreview = false
     @Published private(set) var routePreviewFailure: String?
 
+    @Published private(set) var currentUser: UserProfile?
+    @Published private(set) var authToken: String?
+    @Published private(set) var isAuthenticating = false
+    @Published private(set) var authFailure: String?
+    @Published private(set) var favoriteAddresses: [FavoriteAddress] = []
+    @Published private(set) var isLoadingFavorites = false
+    @Published private(set) var favoritesFailure: String?
+
     private let bluetooth = ESP32BLECentral()
     private let liveLocation = CoreLocationNavigationSource()
     private let searchLocation = SearchLocationBiasSource()
     private var liveRouteProvider: AmapGatewayRouteProvider
     private var placeProvider: AmapGatewayPlaceProvider
+    private var accountClient: AccountGatewayClient
+    private let tokenBox: LockedTokenBox
+    private let webAuthSession = GoogleWebAuthSession()
     private let mediaController = AppleMusicRemoteController()
     let surroundingMap: SurroundingMapStore
     @Published private(set) var mapGatewayBaseURL: URL
@@ -39,13 +50,19 @@ final class AppModel: ObservableObject {
     private var routePreviewGeneration: UInt64 = 0
 
     private static let recentPlacesKey = "MotoGPS.RecentPlaces.v1"
+    private static let authUserKey = "MotoGPS.AuthUser.v1"
+    private static let favoritesCacheKey = "MotoGPS.FavoritesCache.v1"
 
     init(gatewayBaseURL: URL = AppConfiguration.gatewayBaseURL) {
-        liveRouteProvider = AmapGatewayRouteProvider(baseURL: gatewayBaseURL)
+        let box = LockedTokenBox()
+        tokenBox = box
+        liveRouteProvider = AmapGatewayRouteProvider(baseURL: gatewayBaseURL) { box.token }
         placeProvider = AmapGatewayPlaceProvider(baseURL: gatewayBaseURL)
+        accountClient = AccountGatewayClient(baseURL: gatewayBaseURL)
         mapGatewayBaseURL = gatewayBaseURL
         surroundingMap = SurroundingMapStore(baseURL: gatewayBaseURL)
         recentPlaces = Self.loadRecentPlaces()
+        loadSavedAuthAndFavorites()
 
         surroundingMap.onScene = { [weak self] scene in
             self?.bluetooth.sendMapScene(scene)
@@ -107,6 +124,11 @@ final class AppModel: ObservableObject {
         searchLocation.prepare()
         mediaController.start()
         bluetooth.connect()
+        if authToken != nil {
+            Task { @MainActor [weak self] in
+                await self?.refreshSessionAndFavorites()
+            }
+        }
 
         #if DEBUG
         // Command-line-only hook for a repeatable phone-to-round-screen smoke
@@ -128,6 +150,10 @@ final class AppModel: ObservableObject {
         (try? GatewayConfiguration.normalizedURL(mapGatewayBaseURL.absoluteString)) != nil
     }
 
+    var isSignedIn: Bool {
+        authToken != nil && currentUser != nil
+    }
+
     func saveGatewayAddress(_ address: String) async throws {
         guard !isNavigationActive, !isUpdatingGateway else {
             throw GatewaySettingsError.navigationActive
@@ -137,10 +163,15 @@ final class AppModel: ObservableObject {
         defer { isUpdatingGateway = false }
         clearDestination()
         await surroundingMap.changeGateway(to: url)
-        liveRouteProvider = AmapGatewayRouteProvider(baseURL: url)
+        let box = tokenBox
+        liveRouteProvider = AmapGatewayRouteProvider(baseURL: url) { box.token }
         placeProvider = AmapGatewayPlaceProvider(baseURL: url)
+        accountClient = AccountGatewayClient(baseURL: url)
         mapGatewayBaseURL = url
         try GatewayConfiguration.save(url.absoluteString)
+        if authToken != nil {
+            await refreshSessionAndFavorites()
+        }
     }
 
     var deviceReady: Bool {
@@ -578,6 +609,254 @@ final class AppModel: ObservableObject {
                 self.isSearchingPlaces = false
                 self.placeSearchFailure = "Error en la búsqueda. Revisa tu conexión."
             }
+        }
+    }
+
+    // MARK: - Auth & Favorites
+
+    func signInWithGoogle() async {
+        guard !isAuthenticating else { return }
+        guard isGatewayConfigured,
+              let gatewayURL = try? GatewayConfiguration.normalizedURL(mapGatewayBaseURL.absoluteString)
+        else {
+            authFailure = "Configura primero la dirección del servidor en Ajustes."
+            return
+        }
+
+        let verifier = AuthPKCEHelper.generateCodeVerifier()
+        let challenge = AuthPKCEHelper.codeChallengeS256(for: verifier)
+        guard let startURL = AuthPKCEHelper.buildGoogleStartURL(
+            gatewayBaseURL: gatewayURL,
+            codeChallenge: challenge
+        ) else {
+            authFailure = "No se pudo construir la URL de inicio de sesión."
+            return
+        }
+
+        authFailure = nil
+        isAuthenticating = true
+        defer { isAuthenticating = false }
+
+        do {
+            let ticket = try await webAuthSession.authenticate(url: startURL)
+            let session = try await accountClient.exchangeAuthTicket(
+                ticket: ticket,
+                codeVerifier: verifier
+            )
+            saveAuthSession(token: session.accessToken, user: session.user)
+            await refreshFavorites()
+        } catch let error as AccountGatewayError {
+            if error != .cancelled {
+                authFailure = error.localizedDescription
+            }
+        } catch {
+            authFailure = "No se pudo completar el inicio de sesión con Google."
+        }
+    }
+
+    func refreshSessionAndFavorites() async {
+        guard let token = authToken else { return }
+        do {
+            let me = try await accountClient.fetchMe(token: token)
+            let tokenToUse = me.refreshedToken ?? token
+            saveAuthSession(token: tokenToUse, user: me.user)
+            await refreshFavorites()
+        } catch let error as AccountGatewayError {
+            if case .unauthorized = error {
+                signOut(expired: true)
+            }
+        } catch {
+            // Keep cached session & favorites offline when server is unreachable.
+        }
+    }
+
+    func refreshFavorites() async {
+        guard let token = authToken else { return }
+        isLoadingFavorites = true
+        favoritesFailure = nil
+        defer { isLoadingFavorites = false }
+        do {
+            let list = try await accountClient.listFavorites(token: token)
+            favoriteAddresses = list
+            cacheFavorites(list)
+            favoritesFailure = nil
+        } catch let error as AccountGatewayError {
+            if case .unauthorized = error {
+                signOut(expired: true)
+            } else {
+                favoritesFailure = "No se pudieron sincronizar tus favoritas; mostrando caché local."
+            }
+        } catch {
+            favoritesFailure = "No se pudieron sincronizar tus favoritas; mostrando caché local."
+        }
+    }
+
+    func favoriteMatching(_ place: PlaceSearchResult) -> FavoriteAddress? {
+        if !place.id.isEmpty,
+           let match = favoriteAddresses.first(where: { $0.placeID == place.id })
+        {
+            return match
+        }
+        return favoriteAddresses.first {
+            PreviewSelectedRouteProvider.distanceM(from: $0.location, to: place.location) <= 25
+        }
+    }
+
+    func selectFavorite(_ favorite: FavoriteAddress) {
+        let place = PlaceSearchResult(
+            id: favorite.placeID,
+            name: favorite.placeName.isEmpty ? favorite.label : favorite.placeName,
+            address: favorite.address,
+            city: favorite.city,
+            district: favorite.district,
+            displayArea: favorite.displayArea,
+            location: favorite.location,
+            distanceM: nil
+        )
+        selectPlace(place)
+    }
+
+    func searchPlacesForFavorites(keywords: String) async throws -> [PlaceSearchResult] {
+        guard isGatewayConfigured else {
+            throw AccountGatewayError.invalidEndpoint
+        }
+        return Self.deduplicated(
+            try await placeProvider.search(keywords: keywords, near: searchLocation.latestPoint)
+        )
+    }
+
+    @discardableResult
+    func saveFavorite(place: PlaceSearchResult, label: String, icon: String) async throws -> FavoriteAddress {
+        guard let token = authToken, isSignedIn else {
+            throw AccountGatewayError.unauthorized("Inicia sesión con Google para guardar favoritas.")
+        }
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanLabel = trimmed.isEmpty ? place.name : trimmed
+        let existing = favoriteMatching(place)
+        do {
+            let saved: FavoriteAddress
+            if let existing {
+                saved = try await accountClient.updateFavorite(
+                    id: existing.id,
+                    UpdateFavoriteRequest(label: cleanLabel, icon: icon),
+                    token: token
+                )
+            } else {
+                saved = try await accountClient.createFavorite(
+                    CreateFavoriteRequest(
+                        label: cleanLabel,
+                        icon: icon,
+                        placeID: place.id.isEmpty ? nil : place.id,
+                        placeName: place.name,
+                        address: place.address.isEmpty ? nil : place.address,
+                        city: place.city.isEmpty ? nil : place.city,
+                        district: place.district.isEmpty ? nil : place.district,
+                        displayArea: place.displayArea.isEmpty ? nil : place.displayArea,
+                        location: place.location
+                    ),
+                    token: token
+                )
+            }
+            let updated = ([saved] + favoriteAddresses.filter { $0.id != saved.id })
+                .sorted {
+                    if $0.sortOrder != $1.sortOrder { return $0.sortOrder < $1.sortOrder }
+                    return $0.updatedAtMs > $1.updatedAtMs
+                }
+            favoriteAddresses = updated
+            cacheFavorites(updated)
+            return saved
+        } catch let error as AccountGatewayError {
+            if case .unauthorized = error { signOut(expired: true) }
+            throw error
+        }
+    }
+
+    @discardableResult
+    func updateFavorite(id: String, label: String, icon: String) async throws -> FavoriteAddress {
+        guard let token = authToken, isSignedIn else {
+            throw AccountGatewayError.unauthorized("Inicia sesión con Google para editar favoritas.")
+        }
+        let cleanLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanLabel.isEmpty else {
+            throw AccountGatewayError.rejected(code: "INVALID_REQUEST", message: "Escribe un nombre para tu dirección favorita.")
+        }
+        do {
+            let updatedItem = try await accountClient.updateFavorite(
+                id: id,
+                UpdateFavoriteRequest(label: cleanLabel, icon: icon),
+                token: token
+            )
+            let updated = favoriteAddresses.map { $0.id == id ? updatedItem : $0 }
+                .sorted {
+                    if $0.sortOrder != $1.sortOrder { return $0.sortOrder < $1.sortOrder }
+                    return $0.updatedAtMs > $1.updatedAtMs
+                }
+            favoriteAddresses = updated
+            cacheFavorites(updated)
+            return updatedItem
+        } catch let error as AccountGatewayError {
+            if case .unauthorized = error { signOut(expired: true) }
+            throw error
+        }
+    }
+
+    func deleteFavorite(id: String) async throws {
+        guard let token = authToken, isSignedIn else {
+            throw AccountGatewayError.unauthorized("Inicia sesión con Google.")
+        }
+        do {
+            try await accountClient.deleteFavorite(id: id, token: token)
+            let updated = favoriteAddresses.filter { $0.id != id }
+            favoriteAddresses = updated
+            cacheFavorites(updated)
+        } catch let error as AccountGatewayError {
+            if case .unauthorized = error { signOut(expired: true) }
+            throw error
+        }
+    }
+
+    func signOut(expired: Bool = false) {
+        authToken = nil
+        tokenBox.token = nil
+        currentUser = nil
+        favoriteAddresses = []
+        favoritesFailure = nil
+        isAuthenticating = false
+        authFailure = expired ? "Tu sesión expiró. Vuelve a iniciar sesión con Google." : nil
+        KeychainTokenStore.clear()
+        UserDefaults.standard.removeObject(forKey: Self.authUserKey)
+        UserDefaults.standard.removeObject(forKey: Self.favoritesCacheKey)
+    }
+
+    private func saveAuthSession(token: String, user: UserProfile) {
+        authToken = token
+        tokenBox.token = token
+        currentUser = user
+        authFailure = nil
+        KeychainTokenStore.save(token)
+        if let data = try? JSONEncoder().encode(user) {
+            UserDefaults.standard.set(data, forKey: Self.authUserKey)
+        }
+    }
+
+    private func cacheFavorites(_ list: [FavoriteAddress]) {
+        if let data = try? JSONEncoder().encode(list) {
+            UserDefaults.standard.set(data, forKey: Self.favoritesCacheKey)
+        }
+    }
+
+    private func loadSavedAuthAndFavorites() {
+        guard let savedToken = KeychainTokenStore.load(),
+              let userData = UserDefaults.standard.data(forKey: Self.authUserKey),
+              let savedUser = try? JSONDecoder().decode(UserProfile.self, from: userData)
+        else { return }
+        authToken = savedToken
+        tokenBox.token = savedToken
+        currentUser = savedUser
+        if let favData = UserDefaults.standard.data(forKey: Self.favoritesCacheKey),
+           let cached = try? JSONDecoder().decode([FavoriteAddress].self, from: favData)
+        {
+            favoriteAddresses = cached
         }
     }
 

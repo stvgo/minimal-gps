@@ -1,6 +1,9 @@
 use crate::{
     geo::{distance_u32_m, fnv1a_64_hex},
-    models::{Maneuver, PlaceItem, Point, RouteBundle, TrafficSegment},
+    models::{
+        truncate_utf8_bytes, Maneuver, PlaceItem, Point, RouteBundle, TrafficSegment,
+        MAX_BLE_INSTRUCTION_BYTES, MAX_BLE_ROAD_NAME_BYTES, MAX_BLE_ROUNDABOUT_EXIT,
+    },
 };
 use serde_json::Value;
 
@@ -251,9 +254,9 @@ pub fn parse_mapbox_routes(json: &Value) -> Result<Vec<RouteBundle>, String> {
                             id: maneuver_id,
                             maneuver_type: map_maneuver(man_type, man_modifier),
                             route_offset_m: route_offset_m.round(),
-                            road_name: name.to_string(),
-                            instruction: instruction.to_string(),
-                            roundabout_exit: exit,
+                            road_name: truncate_utf8_bytes(name, MAX_BLE_ROAD_NAME_BYTES),
+                            instruction: truncate_utf8_bytes(instruction, MAX_BLE_INSTRUCTION_BYTES),
+                            roundabout_exit: exit.min(MAX_BLE_ROUNDABOUT_EXIT),
                         });
                         maneuver_id += 1;
                         route_offset_m += step_dist;

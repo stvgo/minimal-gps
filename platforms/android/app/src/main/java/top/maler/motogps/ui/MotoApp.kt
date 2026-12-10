@@ -25,6 +25,7 @@ class PlatformActions(
     val openAppSettings: () -> Unit,
     val openBluetoothSettings: () -> Unit,
     val openNotificationAccess: () -> Unit,
+    val startGoogleLogin: () -> Unit,
     val moveToBackground: () -> Unit,
 )
 
@@ -53,6 +54,7 @@ fun MotoApp(model: AppModel, platform: PlatformActions) {
         openDataUse = { overlay = Overlay.DATA_USE },
         openAppSettings = platform.openAppSettings,
         requestLocation = platform.requestLocation,
+        startGoogleLogin = platform.startGoogleLogin,
     )
 
     // A ride keeps running in the background; Back never ends it silently.

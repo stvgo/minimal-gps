@@ -19,8 +19,11 @@ import top.maler.motogps.ble.BleDeviceSnapshot
 import top.maler.motogps.ble.Esp32BleCentral
 import top.maler.motogps.core.BleGoldenCheck
 import top.maler.motogps.core.NavCoreSnapshot
+import top.maler.motogps.gateway.AuthCallbackResult
+import top.maler.motogps.gateway.AuthFlow
 import top.maler.motogps.gateway.GatewayClient
 import top.maler.motogps.gateway.GatewayConfiguration
+import top.maler.motogps.gateway.GatewayException
 import top.maler.motogps.gateway.KeyValueStore
 import top.maler.motogps.gateway.gatewayJson
 import top.maler.motogps.location.AndroidNavigationLocationSource
@@ -28,9 +31,13 @@ import top.maler.motogps.location.SearchLocationBiasSource
 import top.maler.motogps.location.SearchLocationStatus
 import top.maler.motogps.map.SurroundingMapStore
 import top.maler.motogps.media.MediaSessionController
+import top.maler.motogps.model.CreateFavoriteRequest
+import top.maler.motogps.model.FavoriteAddress
 import top.maler.motogps.model.GCJ02Point
 import top.maler.motogps.model.PlaceSearchResult
 import top.maler.motogps.model.RouteRequest
+import top.maler.motogps.model.UpdateFavoriteRequest
+import top.maler.motogps.model.UserProfile
 import top.maler.motogps.model.WGS84Point
 import top.maler.motogps.nav.DemoNavigationLocationSource
 import top.maler.motogps.nav.DemoNavigationRouteProvider
@@ -105,6 +112,21 @@ class AppModel(private val context: Context) {
     var hasMediaAccess by mutableStateOf(false)
         private set
 
+    var currentUser by mutableStateOf<UserProfile?>(null)
+        private set
+    var authToken by mutableStateOf<String?>(null)
+        private set
+    var isAuthenticating by mutableStateOf(false)
+        private set
+    var authFailure by mutableStateOf<String?>(null)
+        private set
+    var favoriteAddresses by mutableStateOf<List<FavoriteAddress>>(emptyList())
+        private set
+    var isLoadingFavorites by mutableStateOf(false)
+        private set
+    var favoritesFailure by mutableStateOf<String?>(null)
+        private set
+
     private val demoFixture: JinanDemoFixture by lazy {
         JinanDemoFixture.parse(context.assets.open(JinanDemoFixture.ASSET_NAME).bufferedReader().use { it.readText() })
     }
@@ -127,9 +149,10 @@ class AppModel(private val context: Context) {
 
     init {
         gatewayBaseUrl = GatewayConfiguration.resolvedUrl(preferences, BuildConfig.BUNDLED_GATEWAY_BASE_URL)
-        gatewayClient = gatewayBaseUrl?.let(::GatewayClient)
+        gatewayClient = gatewayBaseUrl?.let { GatewayClient(it) { authToken } }
         surroundingMap = SurroundingMapStore(context, scope, gatewayBaseUrl)
         recentPlaces = loadRecentPlaces()
+        loadSavedAuthAndFavorites()
 
         surroundingMap.onScene = { scene -> bluetooth.sendMapScene(scene.toBleInput()) }
         bluetooth.onSnapshotChange = { snapshot -> device = snapshot }
@@ -173,6 +196,9 @@ class AppModel(private val context: Context) {
         media.start()
         hasMediaAccess = media.hasAccess
         bluetooth.connect()
+        if (authToken != null) {
+            refreshSessionAndFavorites()
+        }
     }
 
     /** Re-evaluates permissions after the user returns from a dialog or system settings. */
@@ -193,6 +219,7 @@ class AppModel(private val context: Context) {
 
     val isGatewayConfigured: Boolean get() = GatewayConfiguration.isValid(gatewayBaseUrl)
     val deviceReady: Boolean get() = device.isReady
+    val isSignedIn: Boolean get() = authToken != null && currentUser != null
 
     /** Navigation can start before BLE is ready; the link resynchronizes on reconnect. */
     val canStartNavigation: Boolean
@@ -255,9 +282,12 @@ class AppModel(private val context: Context) {
         try {
             clearDestination()
             surroundingMap.changeGateway(url)
-            gatewayClient = GatewayClient(url)
+            gatewayClient = GatewayClient(url) { authToken }
             gatewayBaseUrl = url
             GatewayConfiguration.save(url, preferences)
+            if (authToken != null) {
+                refreshSessionAndFavorites()
+            }
         } finally {
             isUpdatingGateway = false
         }
@@ -277,6 +307,7 @@ class AppModel(private val context: Context) {
     }
 
     fun gatewayClientOrNull(): GatewayClient? = gatewayClient
+    fun currentBiasPoint(): WGS84Point? = searchLocation.latestPoint
 
     // ------------------------------------------------------------- destination search
 
@@ -585,7 +616,231 @@ class AppModel(private val context: Context) {
         runtime.onFailure = { message -> if (this.runtime === runtime) navigationFailure = message }
     }
 
-    // ------------------------------------------------------------- recent places
+    // ------------------------------------------------------------- recent places & favorites
+
+    fun beginGoogleLogin(): String? {
+        val baseUrl = gatewayBaseUrl
+        if (baseUrl.isNullOrBlank() || !isGatewayConfigured) {
+            authFailure = "Configura primero la dirección del gateway en Ajustes."
+            return null
+        }
+        val verifier = AuthFlow.generateCodeVerifier()
+        val challenge = AuthFlow.codeChallengeS256(verifier)
+        preferences.putString(PENDING_OAUTH_VERIFIER_KEY, verifier)
+        authFailure = null
+        isAuthenticating = true
+        return AuthFlow.buildGoogleStartUrl(baseUrl, challenge)
+    }
+
+    fun dismissAuthenticatingIfPending() {
+        if (isAuthenticating) {
+            isAuthenticating = false
+        }
+    }
+
+    fun clearAuthFailure() {
+        authFailure = null
+    }
+
+    fun handleAuthCallbackUri(uriString: String?) {
+        when (val parsed = AuthFlow.parseCallbackUri(uriString)) {
+            AuthCallbackResult.Ignored -> Unit
+            is AuthCallbackResult.Failure -> {
+                preferences.remove(PENDING_OAUTH_VERIFIER_KEY)
+                isAuthenticating = false
+                authFailure = AuthFlow.localizedErrorMessage(parsed.errorCode)
+            }
+            is AuthCallbackResult.Ticket -> {
+                val client = gatewayClient
+                val verifier = preferences.getString(PENDING_OAUTH_VERIFIER_KEY)
+                preferences.remove(PENDING_OAUTH_VERIFIER_KEY)
+                if (client == null || verifier.isNullOrBlank()) {
+                    isAuthenticating = false
+                    authFailure = "La solicitud de inicio de sesión expiró. Inténtalo de nuevo."
+                    return
+                }
+                isAuthenticating = true
+                authFailure = null
+                scope.launch {
+                    try {
+                        val session = client.exchangeAuthTicket(parsed.ticket, verifier)
+                        saveAuthSession(session.accessToken, session.user)
+                        isAuthenticating = false
+                        refreshFavorites()
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        isAuthenticating = false
+                        authFailure = error.message ?: "No se pudo completar el inicio de sesión con Google."
+                    }
+                }
+            }
+        }
+    }
+
+    fun refreshSessionAndFavorites() {
+        val client = gatewayClient ?: return
+        if (authToken == null) return
+        scope.launch {
+            try {
+                val me = client.fetchMe()
+                val tokenToUse = me.refreshedToken ?: authToken ?: return@launch
+                saveAuthSession(tokenToUse, me.user)
+                refreshFavorites()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: GatewayException.Unauthorized) {
+                signOut(expired = true)
+            } catch (_: Exception) {
+                // Keep cached session & favorites offline when server is temporarily unreachable.
+            }
+        }
+    }
+
+    fun refreshFavorites() {
+        val client = gatewayClient ?: return
+        if (authToken == null) return
+        isLoadingFavorites = true
+        favoritesFailure = null
+        scope.launch {
+            try {
+                val list = client.listFavorites()
+                favoriteAddresses = list
+                cacheFavorites(list)
+                favoritesFailure = null
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: GatewayException.Unauthorized) {
+                signOut(expired = true)
+            } catch (_: Exception) {
+                favoritesFailure = "No se pudieron sincronizar tus favoritas; mostrando caché local."
+            } finally {
+                isLoadingFavorites = false
+            }
+        }
+    }
+
+    fun favoriteMatching(place: PlaceSearchResult): FavoriteAddress? {
+        if (place.id.isNotEmpty()) {
+            favoriteAddresses.firstOrNull { it.placeId == place.id }?.let { return it }
+        }
+        return favoriteAddresses.firstOrNull {
+            PreviewSelectedRouteProvider.distanceM(it.location, place.location) <= 25.0
+        }
+    }
+
+    fun selectFavorite(favorite: FavoriteAddress) {
+        selectPlace(favorite.toPlaceSearchResult())
+    }
+
+    suspend fun saveFavorite(place: PlaceSearchResult, label: String, icon: String): FavoriteAddress {
+        val client = gatewayClient ?: throw IllegalStateException("Configura la dirección del gateway en Ajustes.")
+        if (!isSignedIn) throw IllegalStateException("Inicia sesión con Google para guardar favoritas.")
+        val cleanLabel = label.trim().ifEmpty { place.name }
+        val existing = favoriteMatching(place)
+        val saved = try {
+            if (existing != null) {
+                client.updateFavorite(existing.id, UpdateFavoriteRequest(label = cleanLabel, icon = icon))
+            } else {
+                client.createFavorite(
+                    CreateFavoriteRequest(
+                        label = cleanLabel,
+                        icon = icon,
+                        placeId = place.id.ifEmpty { null },
+                        placeName = place.name,
+                        address = place.address.ifEmpty { null },
+                        city = place.city.ifEmpty { null },
+                        district = place.district.ifEmpty { null },
+                        displayArea = place.displayArea.ifEmpty { null },
+                        location = place.location,
+                    ),
+                )
+            }
+        } catch (unauth: GatewayException.Unauthorized) {
+            signOut(expired = true)
+            throw unauth
+        }
+        val updated = (listOf(saved) + favoriteAddresses.filter { it.id != saved.id })
+            .sortedWith(compareBy<FavoriteAddress> { it.sortOrder }.thenByDescending { it.updatedAtMs })
+        favoriteAddresses = updated
+        cacheFavorites(updated)
+        return saved
+    }
+
+    suspend fun updateFavorite(id: String, label: String, icon: String): FavoriteAddress {
+        val client = gatewayClient ?: throw IllegalStateException("Configura la dirección del gateway en Ajustes.")
+        val cleanLabel = label.trim()
+        require(cleanLabel.isNotEmpty()) { "Escribe un nombre para tu dirección favorita." }
+        val updatedItem = try {
+            client.updateFavorite(id, UpdateFavoriteRequest(label = cleanLabel, icon = icon))
+        } catch (unauth: GatewayException.Unauthorized) {
+            signOut(expired = true)
+            throw unauth
+        }
+        val updated = favoriteAddresses.map { if (it.id == id) updatedItem else it }
+            .sortedWith(compareBy<FavoriteAddress> { it.sortOrder }.thenByDescending { it.updatedAtMs })
+        favoriteAddresses = updated
+        cacheFavorites(updated)
+        return updatedItem
+    }
+
+    suspend fun deleteFavorite(id: String) {
+        val client = gatewayClient ?: throw IllegalStateException("Configura la dirección del gateway en Ajustes.")
+        try {
+            client.deleteFavorite(id)
+        } catch (unauth: GatewayException.Unauthorized) {
+            signOut(expired = true)
+            throw unauth
+        }
+        val updated = favoriteAddresses.filterNot { it.id == id }
+        favoriteAddresses = updated
+        cacheFavorites(updated)
+    }
+
+    fun signOut(expired: Boolean = false) {
+        authToken = null
+        currentUser = null
+        favoriteAddresses = emptyList()
+        favoritesFailure = null
+        isAuthenticating = false
+        authFailure = if (expired) "Tu sesión expiró. Vuelve a iniciar sesión con Google." else null
+        preferences.remove(AUTH_TOKEN_KEY)
+        preferences.remove(AUTH_USER_KEY)
+        preferences.remove(FAVORITES_CACHE_KEY)
+        preferences.remove(PENDING_OAUTH_VERIFIER_KEY)
+    }
+
+    private fun saveAuthSession(token: String, user: UserProfile) {
+        authToken = token
+        currentUser = user
+        authFailure = null
+        preferences.putString(AUTH_TOKEN_KEY, token)
+        preferences.putString(AUTH_USER_KEY, gatewayJson.encodeToString(UserProfile.serializer(), user))
+    }
+
+    private fun cacheFavorites(list: List<FavoriteAddress>) {
+        preferences.putString(
+            FAVORITES_CACHE_KEY,
+            gatewayJson.encodeToString(ListSerializer(FavoriteAddress.serializer()), list),
+        )
+    }
+
+    private fun loadSavedAuthAndFavorites() {
+        val savedToken = preferences.getString(AUTH_TOKEN_KEY)?.takeIf { it.isNotBlank() }
+        val savedUser = runCatching {
+            preferences.getString(AUTH_USER_KEY)?.let {
+                gatewayJson.decodeFromString(UserProfile.serializer(), it)
+            }
+        }.getOrNull()
+        if (savedToken != null && savedUser != null) {
+            authToken = savedToken
+            currentUser = savedUser
+            favoriteAddresses = runCatching {
+                val raw = preferences.getString(FAVORITES_CACHE_KEY) ?: return@runCatching emptyList()
+                gatewayJson.decodeFromString(ListSerializer(FavoriteAddress.serializer()), raw)
+            }.getOrDefault(emptyList())
+        }
+    }
 
     private fun remember(place: PlaceSearchResult) {
         val key = placeIdentity(place)
@@ -602,6 +857,10 @@ class AppModel(private val context: Context) {
 
     companion object {
         private const val RECENT_PLACES_KEY = "MotoGPS.RecentPlaces.v1"
+        private const val AUTH_TOKEN_KEY = "MotoGPS.AuthToken.v1"
+        private const val AUTH_USER_KEY = "MotoGPS.AuthUser.v1"
+        private const val FAVORITES_CACHE_KEY = "MotoGPS.FavoritesCache.v1"
+        private const val PENDING_OAUTH_VERIFIER_KEY = "MotoGPS.PendingOAuthVerifier.v1"
 
         fun deduplicated(places: List<PlaceSearchResult>): List<PlaceSearchResult> {
             val seen = HashSet<String>()

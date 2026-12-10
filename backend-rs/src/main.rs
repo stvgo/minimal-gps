@@ -262,6 +262,8 @@ async fn root_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         <p>Motor inteligente con Google Maps, caché de cuota gratuita, rutas aprendidas ({trips} recorridos, {cells} celdas) y optimización por tráfico + vías principales.</p>
         <div class="endpoints">
             <div><strong>GET</strong> /healthz - Estado, caché y memoria</div>
+            <div><strong>GET</strong> /v1/auth/google/start - Login con Google OAuth</div>
+            <div><strong>GET/POST</strong> /v1/favorites - Direcciones favoritas por usuario</div>
             <div><strong>GET</strong> /v1/places - Búsqueda con Google Places + caché</div>
             <div><strong>POST</strong> /v1/route-options - Rutas + atajos aprendidos</div>
             <div><strong>POST</strong> /v1/routes - Ruta activa / refresco protegido</div>

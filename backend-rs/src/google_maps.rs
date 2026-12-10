@@ -3,7 +3,10 @@ use crate::{
         cumulative_distances_m, decode_encoded_polyline, distance_u32_m, fnv1a_64_hex,
         point_to_segment_projection_m, polyline_length_m,
     },
-    models::{Maneuver, PlaceItem, Point, RouteBundle, TrafficSegment},
+    models::{
+        truncate_utf8_bytes, Maneuver, PlaceItem, Point, RouteBundle, TrafficSegment,
+        MAX_BLE_INSTRUCTION_BYTES, MAX_BLE_ROAD_NAME_BYTES, MAX_BLE_ROUNDABOUT_EXIT,
+    },
 };
 use serde_json::{json, Value};
 
@@ -421,18 +424,30 @@ pub fn parse_routes_response(payload: &Value, id_prefix: &str) -> Result<Vec<Rou
                             .and_then(|n| n.get("maneuver"))
                             .and_then(|m| m.as_str())
                             .unwrap_or("STRAIGHT");
-                        let instructions = nav
+                        let raw_instructions = nav
                             .and_then(|n| n.get("instructions"))
                             .and_then(|i| i.as_str())
                             .unwrap_or("")
-                            .replace('\n', " ")
-                            .trim()
-                            .to_string();
+                            .trim();
+                        let primary_line = raw_instructions
+                            .lines()
+                            .map(str::trim)
+                            .find(|l| !l.is_empty())
+                            .unwrap_or("");
+                        let joined_instructions: String = raw_instructions
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let instruction = if joined_instructions.len() <= MAX_BLE_INSTRUCTION_BYTES {
+                            joined_instructions
+                        } else {
+                            truncate_utf8_bytes(primary_line, MAX_BLE_INSTRUCTION_BYTES)
+                        };
 
                         let mapped = map_google_maneuver(raw_maneuver);
-                        let road_name = extract_road_name(&instructions);
+                        let road_name = extract_road_name(primary_line);
                         let roundabout_exit = if mapped == "roundabout" {
-                            extract_roundabout_exit(&instructions)
+                            extract_roundabout_exit(raw_instructions).min(MAX_BLE_ROUNDABOUT_EXIT)
                         } else {
                             0
                         };
@@ -464,7 +479,7 @@ pub fn parse_routes_response(payload: &Value, id_prefix: &str) -> Result<Vec<Rou
                             maneuver_type: mapped,
                             route_offset_m: maneuver_offset_m.round(),
                             road_name,
-                            instruction: instructions.chars().take(256).collect(),
+                            instruction,
                             roundabout_exit,
                         });
                         maneuver_id += 1;
@@ -644,22 +659,63 @@ pub fn map_google_maneuver(raw: &str) -> String {
     .to_string()
 }
 
+fn find_case_insensitive_tail<'a>(haystack: &'a str, needle: &str) -> Option<&'a str> {
+    let needle_lower: Vec<char> = needle.chars().flat_map(|c| c.to_lowercase()).collect();
+    if needle_lower.is_empty() {
+        return None;
+    }
+    for (byte_idx, _) in haystack.char_indices() {
+        let mut rest_chars = haystack[byte_idx..].char_indices();
+        let mut matched_end: Option<usize> = None;
+        let mut ni = 0usize;
+        while ni < needle_lower.len() {
+            let Some((rel_idx, ch)) = rest_chars.next() else {
+                break;
+            };
+            let mut ok = true;
+            for lc in ch.to_lowercase() {
+                if ni >= needle_lower.len() || needle_lower[ni] != lc {
+                    ok = false;
+                    break;
+                }
+                ni += 1;
+            }
+            if !ok {
+                ni = 0;
+                break;
+            }
+            matched_end = Some(byte_idx + rel_idx + ch.len_utf8());
+        }
+        if ni == needle_lower.len() {
+            if let Some(end) = matched_end {
+                return Some(&haystack[end..]);
+            }
+        }
+    }
+    None
+}
+
 pub fn extract_road_name(instruction: &str) -> String {
-    let clean = instruction.trim();
-    if clean.is_empty() {
+    let primary = instruction
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    if primary.is_empty() {
         return String::new();
     }
     for sep in [
+        " con dirección a ",
+        " en dirección a ",
         " hacia ",
         " por ",
-        " en dirección a ",
         " en ",
         " onto ",
         " toward ",
         " on ",
     ] {
-        if let Some(pos) = clean.to_lowercase().find(sep) {
-            let tail = clean[pos + sep.len()..].trim();
+        if let Some(raw_tail) = find_case_insensitive_tail(primary, sep) {
+            let tail = raw_tail.trim();
             let trimmed = tail
                 .split(['\n', ',', '('])
                 .next()
@@ -667,11 +723,11 @@ pub fn extract_road_name(instruction: &str) -> String {
                 .trim()
                 .trim_end_matches('.');
             if !trimmed.is_empty() {
-                return trimmed.chars().take(96).collect();
+                return truncate_utf8_bytes(trimmed, MAX_BLE_ROAD_NAME_BYTES);
             }
         }
     }
-    clean.chars().take(96).collect()
+    truncate_utf8_bytes(primary, MAX_BLE_ROAD_NAME_BYTES)
 }
 
 fn extract_roundabout_exit(instruction: &str) -> u32 {
@@ -782,4 +838,76 @@ fn build_traffic_segments(
         end_offset_m: total_distance_m.max(1.0).round(),
         level: level.to_string(),
     }]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{MAX_BLE_INSTRUCTION_BYTES, MAX_BLE_ROAD_NAME_BYTES};
+    use serde_json::json;
+
+    #[test]
+    fn parse_google_routes_enforces_ble_utf8_byte_limits_and_clean_road_names() {
+        let long_instruction = "Gira a la derecha con dirección a Avenida Circunvalar José María Córdova / Carrera 43A\nPasa por Estación de Servicio Terpel a la derecha\nEl destino está a la izquierda";
+        let payload = json!({
+            "routes": [{
+                "distanceMeters": 1200,
+                "duration": "180s",
+                "staticDuration": "150s",
+                "polyline": {
+                    "geoJsonLinestring": {
+                        "coordinates": [
+                            [-75.5700, 6.2100],
+                            [-75.5650, 6.2150],
+                            [-75.5600, 6.2200]
+                        ]
+                    }
+                },
+                "legs": [{
+                    "steps": [{
+                        "distanceMeters": 1200,
+                        "startLocation": {
+                            "latLng": { "latitude": 6.2100, "longitude": -75.5700 }
+                        },
+                        "navigationInstruction": {
+                            "maneuver": "TURN_RIGHT",
+                            "instructions": long_instruction
+                        }
+                    }]
+                }]
+            }]
+        });
+
+        let bundles = parse_routes_response(&payload, "test").unwrap();
+        assert_eq!(bundles.len(), 1);
+        let first = &bundles[0].maneuvers[0];
+        assert!(
+            first.road_name.len() <= MAX_BLE_ROAD_NAME_BYTES,
+            "road_name byte length {} exceeded {}: {:?}",
+            first.road_name.len(),
+            MAX_BLE_ROAD_NAME_BYTES,
+            first.road_name
+        );
+        assert!(
+            first.instruction.len() <= MAX_BLE_INSTRUCTION_BYTES,
+            "instruction byte length {} exceeded {}: {:?}",
+            first.instruction.len(),
+            MAX_BLE_INSTRUCTION_BYTES,
+            first.instruction
+        );
+        assert!(
+            !first.road_name.contains("Pasa por"),
+            "road_name should use primary line only: {:?}",
+            first.road_name
+        );
+        assert!(first.road_name.starts_with("Avenida Circunvalar"));
+    }
+
+    #[test]
+    fn extract_road_name_handles_multibyte_case_folding_without_panicking() {
+        // Turkish dotted capital 'İ' (2 bytes in UTF-8) expands to 3 bytes when lowercased.
+        let extracted = extract_road_name("İSTANBUL continúa por Avenida Libertadores de América y Simón Bolívar");
+        assert!(extracted.len() <= MAX_BLE_ROAD_NAME_BYTES);
+        assert!(extracted.starts_with("Avenida Libertadores"));
+    }
 }

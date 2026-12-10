@@ -9,7 +9,9 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import top.maler.motogps.model.CreateFavoriteRequest
 import top.maler.motogps.model.RouteRequest
+import top.maler.motogps.model.UpdateFavoriteRequest
 import top.maler.motogps.model.WGS84Point
 
 class GatewayClientTest {
@@ -108,5 +110,62 @@ class GatewayClientTest {
         assertEquals(30_000L, GatewayClient.retryAfterMs("600", 0))
         assertEquals(250L, GatewayClient.retryAfterMs("0", 0))
         assertEquals(2_000L, GatewayClient.retryAfterMs(null, 1))
+    }
+
+    @Test
+    fun authExchangeAndFavoritesCrudAttachBearerAndHandleUnauthorized(): Unit = runBlocking {
+        var currentToken: String? = null
+        val authedClient = GatewayClient(
+            server.url("/moto-gps/api/").toString().replace(server.hostName, "localhost"),
+            authTokenProvider = { currentToken },
+        )
+
+        server.enqueue(
+            MockResponse().setBody(
+                """{"protocol_version":1,"access_token":"tok_123","expires_at_ms":9999999999999,"user":{"id":"usr_1","email":"stiven@gmail.com","name":"Stiven"}}""",
+            ),
+        )
+        val session = authedClient.exchangeAuthTicket("ticket_1", "verifier_1")
+        assertEquals("tok_123", session.accessToken)
+        assertEquals("stiven@gmail.com", session.user.email)
+        val exReq = server.takeRequest()
+        assertEquals("/moto-gps/api/v1/auth/exchange", exReq.path)
+
+        currentToken = session.accessToken
+        server.enqueue(
+            MockResponse().setResponseCode(201).setBody(
+                """{"protocol_version":1,"favorite":{"id":"fav_1","label":"Casa","icon":"home","place_id":"p1","place_name":"Calle 85","address":"Calle 85 #11","city":"Bogotá","district":"Chapinero","display_area":"Bogotá · Chapinero","location":{"coordinate_system":"WGS84","longitude_deg":-74.05,"latitude_deg":4.66},"sort_order":0,"created_at_ms":1,"updated_at_ms":1}}""",
+            ),
+        )
+        val created = authedClient.createFavorite(
+            CreateFavoriteRequest(
+                label = "Casa",
+                icon = "home",
+                placeId = "p1",
+                placeName = "Calle 85",
+                location = WGS84Point(longitudeDeg = -74.05, latitudeDeg = 4.66),
+            ),
+        )
+        assertEquals("fav_1", created.id)
+        val createReq = server.takeRequest()
+        assertEquals("Bearer tok_123", createReq.getHeader("Authorization"))
+
+        server.enqueue(
+            MockResponse().setBody(
+                """{"protocol_version":1,"favorite":{"id":"fav_1","label":"Mi Casa","icon":"heart","place_id":"p1","place_name":"Calle 85","location":{"coordinate_system":"WGS84","longitude_deg":-74.05,"latitude_deg":4.66},"sort_order":0,"created_at_ms":1,"updated_at_ms":2}}""",
+            ),
+        )
+        val updated = authedClient.updateFavorite("fav_1", UpdateFavoriteRequest(label = "Mi Casa", icon = "heart"))
+        assertEquals("Mi Casa", updated.label)
+        assertEquals("PATCH", server.takeRequest().method)
+
+        server.enqueue(MockResponse().setBody("""{"protocol_version":1,"favorites":[]}"""))
+        assertEquals(0, authedClient.listFavorites().size)
+        assertEquals("Bearer tok_123", server.takeRequest().getHeader("Authorization"))
+
+        server.enqueue(MockResponse().setResponseCode(401).setBody("""{"error":{"code":"UNAUTHORIZED","message":"Sesión expirada"}}"""))
+        assertThrows(GatewayException.Unauthorized::class.java) {
+            runBlocking { authedClient.deleteFavorite("fav_1") }
+        }
     }
 }

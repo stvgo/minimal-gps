@@ -217,6 +217,7 @@ int BleNavTransport::gap_event(ble_gap_event* event, void* argument) {
     case BLE_GAP_EVENT_CONNECT:
       if (event->connect.status == 0) {
         self->advertising_.store(false);
+        self->conn_params_updated_.store(false);
         self->connection_handle_.store(event->connect.conn_handle);
         self->connected_.store(true);
         // With a restored iOS bond NimBLE can report encryption and the TX
@@ -234,24 +235,10 @@ int BleNavTransport::gap_event(ble_gap_event* event, void* argument) {
         self->session_id_.store(0);
         self->connection_epoch_.fetch_add(1);
 
-        // Request motorcycle-resilient connection parameters: low latency
-        // for 5 Hz + MapScene updates while allowing up to 6 s supervision
-        // timeout across brief pocket/body RF shielding fades.
-        ble_gap_upd_params conn_params{};
-        conn_params.itvl_min = 12;
-        conn_params.itvl_max = 24;
-        conn_params.latency = 0;
-        conn_params.supervision_timeout = 600;
-        conn_params.min_ce_len = 0;
-        conn_params.max_ce_len = 0;
-        const int upd_rc =
-            ble_gap_update_params(event->connect.conn_handle, &conn_params);
-        if (upd_rc != 0) {
-          ESP_LOGD(kTag, "conn param update request rc=%d", upd_rc);
-        }
+        self->request_conn_params(event->connect.conn_handle);
 
         ESP_LOGI(kTag,
-                 "iPhone connected; handle=%u mtu=%u encrypted=%u subscribed=%u",
+                 "phone connected; handle=%u mtu=%u encrypted=%u subscribed=%u",
                  event->connect.conn_handle, initial_mtu,
                  self->encrypted_.load() ? 1U : 0U,
                  self->subscribed_.load() ? 1U : 0U);
@@ -269,6 +256,7 @@ int BleNavTransport::gap_event(ble_gap_event* event, void* argument) {
       self->connected_.store(false);
       self->encrypted_.store(false);
       self->subscribed_.store(false);
+      self->conn_params_updated_.store(false);
       self->advertising_.store(false);
       self->connection_handle_.store(kNoConnection);
       self->peer_max_frame_size_.store(20);
@@ -324,6 +312,28 @@ int BleNavTransport::gap_event(ble_gap_event* event, void* argument) {
       self->encrypted_.store(encrypted);
       ESP_LOGI(kTag, "link encryption %s: status=%d",
                encrypted ? "ready" : "not ready", event->enc_change.status);
+      // Initial param update on CONNECT is often ignored while pairing or
+      // encryption setup is active. Retry once after encryption settles.
+      if (encrypted && !self->conn_params_updated_.load()) {
+        self->request_conn_params(event->enc_change.conn_handle);
+      }
+      return 0;
+    }
+
+    case BLE_GAP_EVENT_CONN_UPDATE: {
+      if (event->conn_update.status == 0) {
+        self->conn_params_updated_.store(true);
+        struct ble_gap_conn_desc description{};
+        if (ble_gap_conn_find(event->conn_update.conn_handle, &description) ==
+            0) {
+          ESP_LOGI(kTag, "conn params updated: itvl=%u latency=%u timeout=%u",
+                   description.conn_itvl, description.conn_latency,
+                   description.supervision_timeout);
+        }
+      } else {
+        ESP_LOGW(kTag, "conn param update failed: status=%d",
+                 event->conn_update.status);
+      }
       return 0;
     }
 
@@ -350,6 +360,24 @@ void BleNavTransport::host_sync() {
     return;
   }
   self->advertise();
+}
+
+void BleNavTransport::request_conn_params(std::uint16_t conn_handle) {
+  // Motorcycle-resilient connection parameters within Apple's BLE guidelines
+  // (interval 20–40 ms, latency 0, supervision timeout 5.0 s < 6 s ceiling)
+  // so 5 Hz snapshots and MapScene bursts flow smoothly across brief pocket/RF
+  // shielding fades without dropping the link.
+  ble_gap_upd_params conn_params{};
+  conn_params.itvl_min = 16;
+  conn_params.itvl_max = 32;
+  conn_params.latency = 0;
+  conn_params.supervision_timeout = 500;
+  conn_params.min_ce_len = 0;
+  conn_params.max_ce_len = 0;
+  const int upd_rc = ble_gap_update_params(conn_handle, &conn_params);
+  if (upd_rc != 0) {
+    ESP_LOGD(kTag, "conn param update request rc=%d", upd_rc);
+  }
 }
 
 void BleNavTransport::advertise() {
@@ -552,8 +580,8 @@ void BleNavTransport::run_rx_worker() {
         last_tx_ms_.store(static_cast<std::uint32_t>(now));
         const std::uint64_t timeout = std::clamp<std::uint64_t>(
             static_cast<std::uint64_t>(
-                phone_status->heartbeat_interval_ms) * 8U,
-            8'000U, 20'000U);
+                phone_status->heartbeat_interval_ms) * 12U,
+            12'000U, 25'000U);
         watchdog_.set_timeout(timeout);
       }
 
@@ -624,9 +652,22 @@ void BleNavTransport::run_rx_worker() {
     }
 
     if (epoch_gate.connected() && watchdog_.expired(now)) {
-      // Keep the physical BLE connection, but mark navigation stale until a
-      // valid frame resumes. This separates radio link from app liveness.
       note_link(false);
+      if (protocol_ready) {
+        // An established session went silent beyond the watchdog while the
+        // physical radio link lingered open. Because on_link_state(false)
+        // clears cached RouteGeometry and MapScene, terminate the stale link
+        // so the phone reconnects quickly and resynchronizes full route/map.
+        protocol_ready = false;
+        const std::uint16_t handle = connection_handle_.load();
+        if (handle != kNoConnection) {
+          ESP_LOGW(kTag,
+                   "link watchdog expired after active session; terminating "
+                   "handle=%u for clean resync",
+                   handle);
+          ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
+        }
+      }
     }
   }
 }

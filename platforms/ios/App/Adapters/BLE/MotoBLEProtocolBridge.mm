@@ -21,11 +21,46 @@ NSError *ProtocolError(moto::ble::Error error, std::size_t offset = 0) {
                          userInfo:@{NSLocalizedDescriptionKey : message}];
 }
 
-std::int32_t CoordinateE6(double value) {
-  constexpr double minimum = static_cast<double>(INT32_MIN);
-  constexpr double maximum = static_cast<double>(INT32_MAX);
+std::int32_t LatitudeE6(double value) {
+  if (!std::isfinite(value)) return 0;
   return static_cast<std::int32_t>(
-      std::clamp(std::round(value * 1'000'000.0), minimum, maximum));
+      std::clamp(std::round(value * 1'000'000.0), -90'000'000.0, 90'000'000.0));
+}
+
+std::int32_t LongitudeE6(double value) {
+  if (!std::isfinite(value)) return 0;
+  return static_cast<std::int32_t>(
+      std::clamp(std::round(value * 1'000'000.0), -180'000'000.0, 180'000'000.0));
+}
+
+bool MapScenePointValid(const moto::ble::GeoPointE6 &point,
+                        const moto::ble::GeoPointE6 &origin) {
+  if (point.latitude_e6 < -90'000'000 || point.latitude_e6 > 90'000'000 ||
+      point.longitude_e6 < -180'000'000 || point.longitude_e6 > 180'000'000) {
+    return false;
+  }
+  const std::int64_t lat_delta =
+      static_cast<std::int64_t>(point.latitude_e6) - origin.latitude_e6;
+  const std::int64_t lon_delta =
+      static_cast<std::int64_t>(point.longitude_e6) - origin.longitude_e6;
+  return lat_delta >= -100'000 && lat_delta <= 100'000 &&
+         lon_delta >= -100'000 && lon_delta <= 100'000;
+}
+
+std::string Utf8Prefix(NSString *value, std::size_t maximum_bytes) {
+  std::string bytes = value.UTF8String ?: "";
+  if (bytes.size() <= maximum_bytes) return bytes;
+
+  // The BLE payload uses byte-sized UTF-8 lengths. Trim on a code-point
+  // boundary so long UTF-8 road names, instructions, or titles cannot make the
+  // shared encoder reject an otherwise valid message.
+  std::size_t end = maximum_bytes;
+  while (end > 0 &&
+         (static_cast<unsigned char>(bytes[end]) & 0xC0U) == 0x80U) {
+    --end;
+  }
+  bytes.resize(end);
+  return bytes;
 }
 
 struct CodecStorage {
@@ -122,29 +157,19 @@ moto::ble::NavigationSnapshot SnapshotFromInput(
   snapshot.total_distance_m = input.totalDistanceM;
   snapshot.speed_deci_kph = input.speedDeciKPH;
   snapshot.speed_limit_kph = input.speedLimitKPH;
-  snapshot.heading_cdeg = input.headingCentiDegrees;
+  snapshot.heading_cdeg =
+      static_cast<std::uint16_t>(input.headingCentiDegrees % 36'000U);
   snapshot.accuracy_dm = input.accuracyDecimeters;
   snapshot.cross_track_dm = input.crossTrackDecimeters;
-  snapshot.roundabout_exit = input.roundaboutExit;
-  snapshot.road_name = input.roadName.UTF8String ?: "";
-  snapshot.instruction = input.instructionText.UTF8String ?: "";
-  return snapshot;
-}
-
-std::string Utf8Prefix(NSString *value, std::size_t maximum_bytes) {
-  std::string bytes = value.UTF8String ?: "";
-  if (bytes.size() <= maximum_bytes) return bytes;
-
-  // The BLE payload uses byte-sized UTF-8 lengths.  Trim on a code-point
-  // boundary so long Chinese titles cannot make the shared decoder reject an
-  // otherwise valid MediaState.
-  std::size_t end = maximum_bytes;
-  while (end > 0 &&
-         (static_cast<unsigned char>(bytes[end]) & 0xC0U) == 0x80U) {
-    --end;
+  snapshot.roundabout_exit = std::min<std::uint8_t>(input.roundaboutExit, 32U);
+  if ((snapshot.flags & moto::ble::NavigationHasRouteView) != 0U &&
+      (snapshot.route_token == 0U || snapshot.route_generation == 0U)) {
+    snapshot.flags = static_cast<std::uint16_t>(
+        snapshot.flags & ~moto::ble::NavigationHasRouteView);
   }
-  bytes.resize(end);
-  return bytes;
+  snapshot.road_name = Utf8Prefix(input.roadName, 63);
+  snapshot.instruction = Utf8Prefix(input.instructionText, 95);
+  return snapshot;
 }
 
 moto::ble::MediaState MediaStateFromInput(MotoBLEMediaStateInput *input) {
@@ -179,27 +204,71 @@ moto::ble::MapBuildingClass MapBuildingClassFromName(NSString *name) {
 
 moto::ble::MapScene MapSceneFromInput(MotoBLEMapSceneInput *input) {
   moto::ble::MapScene scene;
-  scene.scene_revision = input.sceneRevision;
-  scene.view_origin = {input.originLatitudeE6, input.originLongitudeE6};
-  scene.radius_m = input.radiusM;
-  scene.roads.reserve(input.roads.count);
+  scene.scene_revision = std::max<std::uint32_t>(input.sceneRevision, 1U);
+  scene.view_origin = {
+      std::clamp<std::int32_t>(input.originLatitudeE6, -90'000'000, 90'000'000),
+      std::clamp<std::int32_t>(input.originLongitudeE6, -180'000'000,
+                               180'000'000)};
+  scene.radius_m = std::clamp<std::uint16_t>(input.radiusM, 100U, 1'500U);
+
+  std::size_t total_road_points = 0;
+  scene.roads.reserve(
+      std::min<std::size_t>(input.roads.count, moto::ble::kMaxMapSceneRoads));
   for (MotoBLEMapRoadInput *source in input.roads) {
+    if (scene.roads.size() >= moto::ble::kMaxMapSceneRoads) break;
+    if (source.points.count < 2 || source.points.count > 255) continue;
     moto::ble::MapRoadPolyline road;
     road.road_class = MapRoadClassFromName(source.className);
     road.points.reserve(source.points.count);
+    bool all_valid = true;
     for (MotoBLEMapPointInput *point in source.points) {
-      road.points.push_back({point.latitudeE6, point.longitudeE6});
+      const moto::ble::GeoPointE6 pt{point.latitudeE6, point.longitudeE6};
+      if (!MapScenePointValid(pt, scene.view_origin)) {
+        all_valid = false;
+        break;
+      }
+      road.points.push_back(pt);
     }
+    if (!all_valid || road.points.size() < 2) continue;
+    if (total_road_points + road.points.size() >
+        moto::ble::kMaxMapSceneRoadPoints) {
+      continue;
+    }
+    total_road_points += road.points.size();
     scene.roads.push_back(std::move(road));
   }
-  scene.buildings.reserve(input.buildings.count);
+
+  std::size_t total_building_points = 0;
+  scene.buildings.reserve(std::min<std::size_t>(
+      input.buildings.count, moto::ble::kMaxMapSceneBuildings));
   for (MotoBLEMapBuildingInput *source in input.buildings) {
+    if (scene.buildings.size() >= moto::ble::kMaxMapSceneBuildings) break;
+    if (source.points.count < 3) continue;
     moto::ble::MapBuildingFootprint building;
     building.building_class = MapBuildingClassFromName(source.className);
     building.points.reserve(source.points.count);
+    bool all_valid = true;
     for (MotoBLEMapPointInput *point in source.points) {
-      building.points.push_back({point.latitudeE6, point.longitudeE6});
+      const moto::ble::GeoPointE6 pt{point.latitudeE6, point.longitudeE6};
+      if (!MapScenePointValid(pt, scene.view_origin)) {
+        all_valid = false;
+        break;
+      }
+      building.points.push_back(pt);
     }
+    while (building.points.size() > 1 &&
+           building.points.front() == building.points.back()) {
+      building.points.pop_back();
+    }
+    if (!all_valid || building.points.size() < 3 ||
+        building.points.size() > 255) {
+      continue;
+    }
+    if (total_building_points + building.points.size() >
+        moto::ble::kMaxMapSceneBuildingPoints) {
+      continue;
+    }
+    total_building_points += building.points.size();
     scene.buildings.push_back(std::move(building));
   }
   return scene;
@@ -474,24 +543,27 @@ moto::ble::ConnectionStatus PhoneConnectionStatus(
 - (NSArray<NSData *> *)encodeRouteGeometryFromSnapshot:(MotoNavCoreSnapshot *)input
                                                    error:(NSError **)error {
   if (!input.hasRouteView || input.routeViewPoints.count == 0 ||
-      input.routeID.length == 0) {
+      input.routeID.length == 0 || input.routeGeneration == 0) {
     return @[];
   }
   auto *storage = static_cast<CodecStorage *>(_storage);
   moto::ble::RouteGeometry geometry;
   geometry.route_token = moto::ble::route_token(input.routeID.UTF8String ?: "");
+  if (geometry.route_token == 0U) {
+    return @[];
+  }
   geometry.route_generation = input.routeGeneration;
   geometry.total_point_count = static_cast<std::uint16_t>(
       std::min<NSUInteger>(input.routeViewPoints.count,
                            moto::ble::kMaxRoutePointsPerChunk));
   geometry.view_origin = {
-      CoordinateE6(input.routeViewOriginLatitudeDeg),
-      CoordinateE6(input.routeViewOriginLongitudeDeg)};
+      LatitudeE6(input.routeViewOriginLatitudeDeg),
+      LongitudeE6(input.routeViewOriginLongitudeDeg)};
   geometry.points.reserve(geometry.total_point_count);
   for (NSUInteger index = 0; index < geometry.total_point_count; ++index) {
     MotoNavPointValue *point = input.routeViewPoints[index];
     geometry.points.push_back(
-        {CoordinateE6(point.latitudeDeg), CoordinateE6(point.longitudeDeg)});
+        {LatitudeE6(point.latitudeDeg), LongitudeE6(point.longitudeDeg)});
   }
   return EncodeMessage(storage, moto::ble::Message{geometry}, 0, error);
 }

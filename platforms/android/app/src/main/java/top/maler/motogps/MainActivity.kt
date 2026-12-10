@@ -17,6 +17,7 @@ import top.maler.motogps.ui.PlatformActions
 
 class MainActivity : ComponentActivity() {
     private val model get() = (application as MotoApplication).model
+    private var waitingForAuthBrowser = false
 
     private val permissionLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         model.onPermissionsChanged()
@@ -35,6 +36,7 @@ class MainActivity : ComponentActivity() {
                         openAppSettings = ::openAppSettings,
                         openBluetoothSettings = { startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) },
                         openNotificationAccess = { startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) },
+                        startGoogleLogin = ::launchGoogleLogin,
                         moveToBackground = { moveTaskToBack(true) },
                     ),
                 )
@@ -43,6 +45,7 @@ class MainActivity : ComponentActivity() {
         // UI tests run offline: no permission prompts, radio or location work.
         if (isUiTest()) return
         model.start()
+        handleAuthIntent(intent)
         if (savedInstanceState == null) {
             // First launch: location ranks search results, nearby devices find
             // the round screen, notifications show the ride while locked.
@@ -56,10 +59,44 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleAuthIntent(intent)
+    }
+
     override fun onResume() {
         super.onResume()
+        if (waitingForAuthBrowser) {
+            waitingForAuthBrowser = false
+            model.dismissAuthenticatingIfPending()
+        }
         // Returning from system settings may have granted or revoked access.
         model.onPermissionsChanged()
+    }
+
+    private fun launchGoogleLogin() {
+        val url = model.beginGoogleLogin() ?: return
+        val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+            putExtras(Bundle().apply { putBinder("android.support.customtabs.extra.SESSION", null) })
+        }
+        waitingForAuthBrowser = true
+        runCatching { startActivity(browserIntent) }.onFailure {
+            waitingForAuthBrowser = false
+            model.dismissAuthenticatingIfPending()
+        }
+    }
+
+    private fun handleAuthIntent(intent: Intent?) {
+        val data = intent?.data ?: return
+        if (data.scheme.equals("motogps", ignoreCase = true) &&
+            data.host.equals("auth", ignoreCase = true)
+        ) {
+            waitingForAuthBrowser = false
+            model.handleAuthCallbackUri(data.toString())
+            intent.data = null
+        }
     }
 
     private fun request(permissions: List<String>) {

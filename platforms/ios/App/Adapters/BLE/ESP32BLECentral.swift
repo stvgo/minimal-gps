@@ -251,12 +251,13 @@ final class ESP32BLECentral: NSObject {
     private var scanTimeoutTask: Task<Void, Never>?
     private var gattSetupTimeoutTask: Task<Void, Never>?
     private var mtuWaitTask: Task<Void, Never>?
-    private var mtuWaitAttempted = false
+    private var mtuWaitAttempts = 0
     private var handshakeTask: Task<Void, Never>?
     private var heartbeatTask: Task<Void, Never>?
     private var heartbeatClock = BLESessionHeartbeatClock()
     private var navigationTransmitTask: Task<Void, Never>?
     private var writePumpTask: Task<Void, Never>?
+    private var writeWithoutResponseStalledSinceMs: UInt64 = 0
     private var lastNavigationTransmitAtMs: UInt64 = 0
     private var lastWriteWithoutResponseAtMs: UInt64 = 0
     private var lastRouteGeometrySignature: RouteGeometrySignature?
@@ -536,10 +537,11 @@ final class ESP32BLECentral: NSObject {
             ? .withoutResponse
             : .withResponse
         let initialMaximum = peripheral.maximumWriteValueLength(for: writeType)
-        if initialMaximum <= 20, !mtuWaitAttempted {
+        if initialMaximum <= 20, mtuWaitAttempts < 4 {
             guard mtuWaitTask == nil else { return }
+            mtuWaitAttempts += 1
             mtuWaitTask = Task { @MainActor [weak self, weak peripheral] in
-                try? await Task.sleep(for: .milliseconds(200))
+                try? await Task.sleep(for: .milliseconds(150))
                 guard !Task.isCancelled,
                       let self,
                       let peripheral,
@@ -550,7 +552,6 @@ final class ESP32BLECentral: NSObject {
                       !self.protocolReady
                 else { return }
                 self.mtuWaitTask = nil
-                self.mtuWaitAttempted = true
                 self.finishProtocolSetup(for: peripheral)
             }
             return
@@ -714,7 +715,7 @@ final class ESP32BLECentral: NSObject {
         gattSetupTimeoutTask = nil
         mtuWaitTask?.cancel()
         mtuWaitTask = nil
-        mtuWaitAttempted = false
+        mtuWaitAttempts = 0
         handshakeTask?.cancel()
         handshakeTask = nil
         heartbeatTask?.cancel()
@@ -724,6 +725,7 @@ final class ESP32BLECentral: NSObject {
         navigationTransmitTask = nil
         writePumpTask?.cancel()
         writePumpTask = nil
+        writeWithoutResponseStalledSinceMs = 0
         lastNavigationTransmitAtMs = 0
         lastWriteWithoutResponseAtMs = 0
         lastRouteGeometrySignature = nil
@@ -877,18 +879,20 @@ final class ESP32BLECentral: NSObject {
         // while encoding runs will become the next coalesced transmission.
         pendingNavigationState = nil
         let geometrySignature = Self.routeGeometrySignature(for: state)
+        let geometryRequired = BLEOutboundBatch.requiresGeometry(
+            hasGeometry: geometrySignature != nil,
+            geometryChanged: geometrySignature != lastRouteGeometrySignature,
+            pendingFrameCount: outboundFrames.count,
+            snapshotFrameCount: 2
+        )
+        let frames: [Data]
+        var geometryIncluded = false
         do {
             // NavigationSnapshot is at most 211 bytes in v1, hence at most two
             // 182-byte GATT values. Use that conservative upper bound before
             // touching the stateful codec so queue-reset recovery does not
             // require encoding the snapshot first and consuming its sequence.
-            let geometryRequired = BLEOutboundBatch.requiresGeometry(
-                hasGeometry: geometrySignature != nil,
-                geometryChanged: geometrySignature != lastRouteGeometrySignature,
-                pendingFrameCount: outboundFrames.count,
-                snapshotFrameCount: 2
-            )
-            let frames = try BLEOutboundBatch.encodeNavigation(
+            frames = try BLEOutboundBatch.encodeNavigation(
                 geometryRequired: geometryRequired,
                 encodeGeometry: { try codec.encodeRouteGeometry(from: state) },
                 encodeSnapshot: {
@@ -897,9 +901,39 @@ final class ESP32BLECentral: NSObject {
                     )
                 }
             )
+            geometryIncluded = geometryRequired
+        } catch {
+            // Local payload encoding errors must never tear down a healthy BLE
+            // radio link or poison the next reconnect loop. Retry snapshot-only
+            // if route geometry encoding caused the rejection; otherwise drop
+            // the malformed snapshot and wait for the next NavCore update.
+            trace("navigation encode failed (geometryRequired=\(geometryRequired)): \(error.localizedDescription)")
+            if geometryRequired {
+                do {
+                    frames = try codec.encodeNavigationSnapshot(
+                        makeSnapshotInput(state, codec: codec)
+                    )
+                    lastRouteGeometrySignature = nil
+                } catch let fallbackError {
+                    trace("dropped unencodable navigation snapshot: \(fallbackError.localizedDescription)")
+                    if pendingNavigationState != nil {
+                        scheduleNavigationTransmit()
+                    }
+                    return
+                }
+            } else {
+                trace("dropped unencodable navigation snapshot: \(error.localizedDescription)")
+                if pendingNavigationState != nil {
+                    scheduleNavigationTransmit()
+                }
+                return
+            }
+        }
+
+        do {
             let didResetQueue = try send(frames)
-            if geometrySignature == nil || geometryRequired || !didResetQueue {
-                lastRouteGeometrySignature = geometrySignature
+            if geometrySignature == nil || geometryIncluded || !didResetQueue {
+                lastRouteGeometrySignature = geometryIncluded || geometrySignature == nil ? geometrySignature : lastRouteGeometrySignature
             } else {
                 // Defensive fallback if batching rules change: never claim a
                 // geometry survived a queue reset unless it was in this batch.
@@ -908,7 +942,6 @@ final class ESP32BLECentral: NSObject {
             lastNavigationTransmitAtMs = Self.monotonicMs()
             flushPendingMapScene()
         } catch {
-            // Preserve the newest state for the next protocol-ready session.
             if pendingNavigationState == nil {
                 pendingNavigationState = state
             }
@@ -928,10 +961,17 @@ final class ESP32BLECentral: NSObject {
               let state = pendingMediaState
         else { return }
 
+        let frames: [Data]
         do {
-            try send(codec.encodeMediaState(makeMediaStateInput(state)))
+            frames = try codec.encodeMediaState(makeMediaStateInput(state))
         } catch {
-            // Keep the immutable latest state for the next healthy session.
+            trace("dropped unencodable media state: \(error.localizedDescription)")
+            pendingMediaState = nil
+            return
+        }
+        do {
+            try send(frames)
+        } catch {
             recoverFromTransportError(error.localizedDescription)
         }
     }
@@ -961,9 +1001,20 @@ final class ESP32BLECentral: NSObject {
                                           queuedFrames: outboundFrames.count)
         else { return }
 
+        let frames: [Data]
+        let sequence: UInt16
         do {
-            let frames = try codec.encodeMapScene(scene.makeBLEInput())
-            let sequence = codec.lastEncodedSequence
+            frames = try codec.encodeMapScene(scene.makeBLEInput())
+            sequence = codec.lastEncodedSequence
+        } catch {
+            // Never tear down the BLE connection over a bad map tile window.
+            trace("dropped unencodable map scene rev=\(scene.revision): \(error.localizedDescription)")
+            pendingMapScene = nil
+            mapSceneFinalFrame = nil
+            return
+        }
+
+        do {
             mapSceneDelivery.queued(revision: scene.revision, sequence: sequence)
             mapSceneFinalFrame = frames.last
             try send(frames)
@@ -971,7 +1022,6 @@ final class ESP32BLECentral: NSObject {
             // Keep the latest complete scene so a later BLE reconnection can
             // restore the map even when the motorcycle has not moved 100 m.
         } catch {
-            // Retain the newest window for a future protocol-ready session.
             recoverFromTransportError(error.localizedDescription)
         }
     }
@@ -1013,19 +1063,25 @@ final class ESP32BLECentral: NSObject {
         if characteristic.properties.contains(.writeWithoutResponse) {
             guard writePumpTask == nil else { return }
             let now = Self.monotonicMs()
+            let canSend = peripheral.canSendWriteWithoutResponse
             switch BLEWritePumpPolicy.action(
                 pendingFrameCount: outboundFrames.count,
-                canSend: peripheral.canSendWriteWithoutResponse,
+                canSend: canSend,
                 nowMs: now,
                 lastSendMs: lastWriteWithoutResponseAtMs,
                 pacingMs: Self.writeWithoutResponsePacingMs
             ) {
             case .idle:
+                if !canSend, writeWithoutResponseStalledSinceMs == 0 {
+                    writeWithoutResponseStalledSinceMs = now
+                }
                 return
             case let .wait(milliseconds):
+                writeWithoutResponseStalledSinceMs = 0
                 scheduleWritePump(afterMs: milliseconds)
                 return
             case .sendOne:
+                writeWithoutResponseStalledSinceMs = 0
                 // Exactly one frame per pump tick. `canSend...` does not expose
                 // how quickly the terminal drains its application RX queue, so
                 // a while loop can still overrun it when iOS reports space.
@@ -1124,6 +1180,34 @@ final class ESP32BLECentral: NSObject {
                         )
                     )
                     self.flushPendingMapScene()
+                    if !self.outboundFrames.isEmpty,
+                       let peripheral = self.peripheral,
+                       let characteristic = self.phoneToDeviceCharacteristic
+                    {
+                        if peripheral.canSendWriteWithoutResponse {
+                            self.writeWithoutResponseStalledSinceMs = 0
+                            if self.writePumpTask == nil {
+                                self.flushWrites()
+                            }
+                        } else {
+                            if self.writeWithoutResponseStalledSinceMs == 0 {
+                                self.writeWithoutResponseStalledSinceMs = now
+                            } else if now >= self.writeWithoutResponseStalledSinceMs &+ 3_000,
+                                      characteristic.properties.contains(.write),
+                                      !self.writeWithResponseInFlight
+                            {
+                                // CoreBluetooth can silently stall writeWithoutResponse
+                                // without calling peripheralIsReady. Nudge with one
+                                // acknowledged write so heartbeats keep flowing.
+                                self.writeWithResponseInFlight = true
+                                self.writeWithoutResponseStalledSinceMs = now
+                                let frame = self.outboundFrames.removeFirst()
+                                peripheral.writeValue(frame, for: characteristic, type: .withResponse)
+                                self.markMapFragmentWritten(frame)
+                                self.trace("nudged stalled outbound queue with reliable write")
+                            }
+                        }
+                    }
                 } catch {
                     self.recoverFromTransportError(error.localizedDescription)
                     return
@@ -1200,16 +1284,17 @@ final class ESP32BLECentral: NSObject {
         input.remainingDurationS = state.remainingDurationS
         input.routeProgressM = clampedUInt32(state.routeProgressM)
         input.totalDistanceM = clampedUInt32(state.totalDistanceM)
-        input.speedDeciKPH = UInt16(clamping: Int((state.speedMPS * 36).rounded()))
+        input.speedDeciKPH = clampedUInt16(state.speedMPS * 36)
         input.speedLimitKPH = state.speedLimitKPH
         if state.headingDeg.isFinite {
-            let heading = state.headingDeg
-            let normalized = heading.truncatingRemainder(dividingBy: 360) + (heading < 0 ? 360 : 0)
-            input.headingCentiDegrees = UInt16(clamping: Int((normalized * 100).rounded()))
+            let rem = state.headingDeg.truncatingRemainder(dividingBy: 360)
+            let normalized = rem < 0 ? rem + 360 : rem
+            let rounded = Int((normalized * 100).rounded())
+            input.headingCentiDegrees = UInt16(((rounded % 36_000) + 36_000) % 36_000)
         }
-        input.accuracyDecimeters = UInt16(clamping: Int((state.horizontalAccuracyM * 10).rounded()))
-        input.crossTrackDecimeters = UInt16(clamping: Int((state.crossTrackDistanceM * 10).rounded()))
-        input.roundaboutExit = state.roundaboutExit
+        input.accuracyDecimeters = clampedUInt16(state.horizontalAccuracyM * 10)
+        input.crossTrackDecimeters = clampedUInt16(state.crossTrackDistanceM * 10)
+        input.roundaboutExit = min(state.roundaboutExit, 32)
         input.roadName = state.roadName
         input.instructionText = state.instructionText
         input.trafficName = state.trafficName
@@ -1233,8 +1318,14 @@ final class ESP32BLECentral: NSObject {
         return input
     }
 
+    private func clampedUInt16(_ value: Double) -> UInt16 {
+        guard value.isFinite else { return 0 }
+        return UInt16(clamping: Int(max(0, min(value.rounded(), Double(UInt16.max)))))
+    }
+
     private func clampedUInt32(_ value: Double) -> UInt32 {
-        UInt32(clamping: Int(max(0, min(value.rounded(), Double(UInt32.max)))))
+        guard value.isFinite else { return 0 }
+        return UInt32(clamping: Int(max(0, min(value.rounded(), Double(UInt32.max)))))
     }
 }
 

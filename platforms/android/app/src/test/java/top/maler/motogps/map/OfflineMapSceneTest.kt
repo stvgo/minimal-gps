@@ -73,4 +73,40 @@ class OfflineMapSceneTest {
         assertTrue(route.maneuvers.zipWithNext().all { (a, b) -> a.routeOffsetM <= b.routeOffsetM })
         assertEquals("demo-jinan-big-data-d-to-inspur-v2-rerouted", fixture.fallbackRoute(true, 1).routeId)
     }
+
+    @Test
+    fun longHighwaySegmentsAreClippedWithinBleDeltaLimitAndOversizedBuildingsExcluded() {
+        val origin = OfflineMapPointE6(6_210_000, -75_570_000)
+        // 30+ km highway segment crossing directly through origin.
+        val longHighway = OfflineMapRoad(
+            osmWayId = 101L,
+            roadClass = "motorway",
+            points = listOf(
+                OfflineMapPointE6(origin.latitudeE6 - 200_000, origin.longitudeE6),
+                OfflineMapPointE6(origin.latitudeE6 + 200_000, origin.longitudeE6),
+            ),
+        )
+        // Oversized building with an outlier vertex > 100,000 E6 away.
+        val oversizedBuilding = OfflineMapBuilding(
+            osmWayId = 202L,
+            name = "giant",
+            buildingClass = "generic",
+            points = listOf(
+                OfflineMapPointE6(origin.latitudeE6 + 100, origin.longitudeE6 + 100),
+                OfflineMapPointE6(origin.latitudeE6 + 100, origin.longitudeE6 + 150_000),
+                OfflineMapPointE6(origin.latitudeE6 + 150_000, origin.longitudeE6 + 150_000),
+            ),
+        )
+        val window = InMemoryOfflineMapSceneIndex(
+            roads = listOf(longHighway),
+            buildings = listOf(oversizedBuilding),
+        ).query(origin, 500, revision = 9)
+
+        assertEquals(1, window.roads.size)
+        val clipped = window.roads.single().points
+        assertEquals(2, clipped.size)
+        assertTrue(clipped.all { kotlin.math.abs(it.latitudeE6 - origin.latitudeE6) <= 100_000 })
+        assertTrue(clipped.all { kotlin.math.abs(it.longitudeE6 - origin.longitudeE6) <= 100_000 })
+        assertTrue(window.buildings.isEmpty())
+    }
 }

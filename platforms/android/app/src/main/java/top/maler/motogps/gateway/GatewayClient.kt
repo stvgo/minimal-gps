@@ -22,6 +22,13 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import top.maler.motogps.model.AuthExchangeRequest
+import top.maler.motogps.model.AuthMeEnvelope
+import top.maler.motogps.model.AuthSessionEnvelope
+import top.maler.motogps.model.CreateFavoriteRequest
+import top.maler.motogps.model.FavoriteAddress
+import top.maler.motogps.model.FavoriteEnvelope
+import top.maler.motogps.model.FavoritesListEnvelope
 import top.maler.motogps.model.GatewayFailureEnvelope
 import top.maler.motogps.model.PlaceSearchEnvelope
 import top.maler.motogps.model.PlaceSearchResult
@@ -30,10 +37,12 @@ import top.maler.motogps.model.RouteEnvelope
 import top.maler.motogps.model.RouteOptionsEnvelope
 import top.maler.motogps.model.RoutePlan
 import top.maler.motogps.model.RouteRequest
+import top.maler.motogps.model.UpdateFavoriteRequest
 import top.maler.motogps.model.WGS84Point
 
 sealed class GatewayException(message: String) : IOException(message) {
     class InvalidEndpoint : GatewayException("路线网关地址无效")
+    class Unauthorized(val serverMessage: String) : GatewayException(serverMessage)
     class Rejected(val code: String, val serverMessage: String) : GatewayException("$serverMessage（$code）")
     class InvalidResponse : GatewayException("路线网关返回了无法识别的数据")
     class HttpStatus(val status: Int) :
@@ -71,6 +80,7 @@ val gatewayJson = Json {
 class GatewayClient(
     val baseUrl: String,
     private val http: OkHttpClient = sharedHttpClient,
+    private val authTokenProvider: () -> String? = { null },
 ) {
     suspend fun route(request: RouteRequest): RouteEnvelope {
         val response = post("v1/routes", request, timeoutSeconds = 15)
@@ -161,12 +171,68 @@ class GatewayClient(
 
     suspend fun recordTrip(payload: RecordedTripPayload) {
         val json = gatewayJson.encodeToString(RecordedTripPayload.serializer(), payload)
-        val request = Request.Builder()
-            .url(endpoint("v1/trips/record"))
-            .header("Accept", "application/json")
+        val request = requestBuilder(endpoint("v1/trips/record"))
             .post(json.toRequestBody(JSON_MEDIA_TYPE))
             .build()
         execute(request, timeoutSeconds = 10).close()
+    }
+
+    suspend fun exchangeAuthTicket(ticket: String, codeVerifier: String): AuthSessionEnvelope {
+        val json = gatewayJson.encodeToString(
+            AuthExchangeRequest.serializer(),
+            AuthExchangeRequest(ticket = ticket, codeVerifier = codeVerifier),
+        )
+        val request = Request.Builder()
+            .url(endpoint("v1/auth/exchange"))
+            .header("Accept", "application/json")
+            .post(json.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        return execute(request, timeoutSeconds = 12).use { decodeSuccess(it, AuthSessionEnvelope.serializer()) }
+    }
+
+    suspend fun fetchMe(): AuthMeEnvelope {
+        val request = get(endpoint("v1/auth/me"))
+        return execute(request, timeoutSeconds = 10).use { decodeSuccess(it, AuthMeEnvelope.serializer()) }
+    }
+
+    suspend fun listFavorites(): List<FavoriteAddress> {
+        val request = get(endpoint("v1/favorites"))
+        val envelope = execute(request, timeoutSeconds = 10).use {
+            decodeSuccess(it, FavoritesListEnvelope.serializer())
+        }
+        return envelope.favorites.filter { it.location.isValid }
+    }
+
+    suspend fun createFavorite(body: CreateFavoriteRequest): FavoriteAddress {
+        val json = gatewayJson.encodeToString(CreateFavoriteRequest.serializer(), body)
+        val request = requestBuilder(endpoint("v1/favorites"))
+            .post(json.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        val envelope = execute(request, timeoutSeconds = 10).use {
+            decodeSuccess(it, FavoriteEnvelope.serializer())
+        }
+        return envelope.favorite
+    }
+
+    suspend fun updateFavorite(id: String, body: UpdateFavoriteRequest): FavoriteAddress {
+        val json = gatewayJson.encodeToString(UpdateFavoriteRequest.serializer(), body)
+        val request = requestBuilder(endpoint("v1/favorites/$id"))
+            .patch(json.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        val envelope = execute(request, timeoutSeconds = 10).use {
+            decodeSuccess(it, FavoriteEnvelope.serializer())
+        }
+        return envelope.favorite
+    }
+
+    suspend fun deleteFavorite(id: String) {
+        val request = requestBuilder(endpoint("v1/favorites/$id")).delete().build()
+        execute(request, timeoutSeconds = 10).use { response ->
+            if (response.code !in 200..299) {
+                val bytes = readBounded(response, MAXIMUM_JSON_BYTES)
+                throw errorForFailureResponse(response.code, bytes)
+            }
+        }
     }
 
     private fun endpoint(path: String): HttpUrl {
@@ -178,13 +244,19 @@ class GatewayClient(
         return url
     }
 
-    private fun get(url: HttpUrl) = Request.Builder().url(url).header("Accept", "application/json").get().build()
+    private fun requestBuilder(url: HttpUrl): Request.Builder {
+        val builder = Request.Builder().url(url).header("Accept", "application/json")
+        authTokenProvider()?.takeIf { it.isNotBlank() }?.let { token ->
+            builder.header("Authorization", "Bearer $token")
+        }
+        return builder
+    }
+
+    private fun get(url: HttpUrl) = requestBuilder(url).get().build()
 
     private suspend fun post(path: String, body: RouteRequest, timeoutSeconds: Long): Response {
         val json = gatewayJson.encodeToString(RouteRequest.serializer(), body)
-        val request = Request.Builder()
-            .url(endpoint(path))
-            .header("Accept", "application/json")
+        val request = requestBuilder(endpoint(path))
             .post(json.toRequestBody(JSON_MEDIA_TYPE))
             .build()
         return execute(request, timeoutSeconds)
@@ -198,12 +270,22 @@ class GatewayClient(
     private suspend fun <T> decodeSuccess(response: Response, serializer: kotlinx.serialization.KSerializer<T>): T {
         val bytes = readBounded(response, MAXIMUM_JSON_BYTES)
         if (response.code !in 200..299) {
-            val failure = runCatching { gatewayJson.decodeFromString(GatewayFailureEnvelope.serializer(), bytes.decodeToString()) }
-                .getOrNull()
-            if (failure != null) throw GatewayException.Rejected(failure.error.code, failure.error.message)
-            throw GatewayException.InvalidResponse()
+            throw errorForFailureResponse(response.code, bytes)
         }
         return decode(bytes, serializer)
+    }
+
+    private fun errorForFailureResponse(statusCode: Int, bytes: ByteArray): GatewayException {
+        val failure = runCatching {
+            gatewayJson.decodeFromString(GatewayFailureEnvelope.serializer(), bytes.decodeToString())
+        }.getOrNull()
+        if (statusCode == 401) {
+            return GatewayException.Unauthorized(failure?.error?.message ?: "Tu sesión expiró.")
+        }
+        if (failure != null) {
+            return GatewayException.Rejected(failure.error.code, failure.error.message)
+        }
+        return GatewayException.InvalidResponse()
     }
 
     private fun <T> decode(bytes: ByteArray, serializer: kotlinx.serialization.KSerializer<T>): T = try {

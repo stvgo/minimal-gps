@@ -165,3 +165,96 @@ data class RecordedTripPayload(
     @SerialName("ended_at_ms") val endedAtMs: Long,
     val points: List<RecordedTripTrackPoint>,
 )
+
+@Serializable
+data class UserProfile(
+    val id: String,
+    val email: String,
+    val name: String,
+    @SerialName("avatar_url") val avatarUrl: String? = null,
+    @SerialName("created_at_ms") val createdAtMs: Long = 0L,
+    @SerialName("last_login_at_ms") val lastLoginAtMs: Long = 0L,
+)
+
+@Serializable
+data class AuthExchangeRequest(
+    val ticket: String,
+    @SerialName("code_verifier") val codeVerifier: String,
+)
+
+@Serializable
+data class AuthSessionEnvelope(
+    @SerialName("protocol_version") val protocolVersion: Int = 1,
+    @SerialName("access_token") val accessToken: String,
+    @SerialName("expires_at_ms") val expiresAtMs: Long,
+    val user: UserProfile,
+)
+
+@Serializable
+data class AuthMeEnvelope(
+    @SerialName("protocol_version") val protocolVersion: Int = 1,
+    val user: UserProfile,
+    @SerialName("refreshed_token") val refreshedToken: String? = null,
+    @SerialName("expires_at_ms") val expiresAtMs: Long? = null,
+)
+
+@Serializable
+data class FavoriteAddress(
+    val id: String,
+    val label: String,
+    val icon: String = "star",
+    @SerialName("place_id") val placeId: String = "",
+    @SerialName("place_name") val placeName: String,
+    val address: String = "",
+    val city: String = "",
+    val district: String = "",
+    @SerialName("display_area") val displayArea: String = "",
+    val location: WGS84Point,
+    @SerialName("sort_order") val sortOrder: Int = 0,
+    @SerialName("created_at_ms") val createdAtMs: Long = 0L,
+    @SerialName("updated_at_ms") val updatedAtMs: Long = 0L,
+) {
+    fun toPlaceSearchResult(): PlaceSearchResult = PlaceSearchResult(
+        id = placeId,
+        name = placeName.ifBlank { label },
+        address = address,
+        city = city,
+        district = district,
+        displayArea = displayArea,
+        location = location,
+        distanceM = null,
+    )
+}
+
+@Serializable
+data class CreateFavoriteRequest(
+    val label: String,
+    val icon: String = "star",
+    @SerialName("place_id") val placeId: String? = null,
+    @SerialName("place_name") val placeName: String,
+    val address: String? = null,
+    val city: String? = null,
+    val district: String? = null,
+    @SerialName("display_area") val displayArea: String? = null,
+    val location: WGS84Point,
+    @SerialName("sort_order") val sortOrder: Int? = null,
+)
+
+@Serializable
+data class UpdateFavoriteRequest(
+    val label: String? = null,
+    val icon: String? = null,
+    @SerialName("sort_order") val sortOrder: Int? = null,
+)
+
+@Serializable
+data class FavoritesListEnvelope(
+    @SerialName("protocol_version") val protocolVersion: Int = 1,
+    val favorites: List<FavoriteAddress> = emptyList(),
+)
+
+@Serializable
+data class FavoriteEnvelope(
+    @SerialName("protocol_version") val protocolVersion: Int = 1,
+    val favorite: FavoriteAddress,
+)

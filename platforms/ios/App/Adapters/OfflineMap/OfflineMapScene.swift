@@ -216,7 +216,10 @@ struct InMemoryOfflineMapSceneIndex: OfflineMapSceneQuerying {
         let buildingCandidates = buildings
             .filter { $0.bounds.intersects(origin: origin, radiusM: radius) }
             .filter {
-                Self.polygonIntersects($0.value.points, origin: origin, radiusM: radius)
+                $0.value.points.count >= 3 &&
+                    $0.value.points.first != $0.value.points.last &&
+                    $0.value.points.allSatisfy { Self.withinBleDelta($0, origin: origin) } &&
+                    Self.polygonIntersects($0.value.points, origin: origin, radiusM: radius)
             }
             .map { indexed in
                 let distance = Self.minimumDistanceM(indexed.value.points, from: origin)
@@ -250,6 +253,79 @@ struct InMemoryOfflineMapSceneIndex: OfflineMapSceneQuerying {
         )
     }
 
+    /// BLE v1 MapScene enforces ±100,000 E6 delta from view_origin. Clipping
+    /// long road segments to ±90,000 E6 leaves all nearby segments untouched
+    /// while preventing 15–50 km Overpass ways from failing encoding.
+    private static let bleMaxCoordinateDeltaE6: Int64 = 100_000
+    private static let roadClipDeltaE6: Int64 = 90_000
+
+    private static func withinBleDelta(
+        _ point: OfflineMapPointE6,
+        origin: OfflineMapPointE6
+    ) -> Bool {
+        guard point.latitudeE6 >= -90_000_000, point.latitudeE6 <= 90_000_000,
+              point.longitudeE6 >= -180_000_000, point.longitudeE6 <= 180_000_000
+        else { return false }
+        let dLat = Int64(point.latitudeE6) - Int64(origin.latitudeE6)
+        let dLon = Int64(point.longitudeE6) - Int64(origin.longitudeE6)
+        return abs(dLat) <= bleMaxCoordinateDeltaE6 && abs(dLon) <= bleMaxCoordinateDeltaE6
+    }
+
+    private static func clipSegmentToBleBox(
+        _ start: OfflineMapPointE6,
+        _ end: OfflineMapPointE6,
+        origin: OfflineMapPointE6
+    ) -> (OfflineMapPointE6, OfflineMapPointE6)? {
+        let minLat = max(Int64(-90_000_000), Int64(origin.latitudeE6) - roadClipDeltaE6)
+        let maxLat = min(Int64(90_000_000), Int64(origin.latitudeE6) + roadClipDeltaE6)
+        let minLon = max(Int64(-180_000_000), Int64(origin.longitudeE6) - roadClipDeltaE6)
+        let maxLon = min(Int64(180_000_000), Int64(origin.longitudeE6) + roadClipDeltaE6)
+
+        let inBox: (OfflineMapPointE6) -> Bool = { pt in
+            Int64(pt.latitudeE6) >= minLat && Int64(pt.latitudeE6) <= maxLat &&
+                Int64(pt.longitudeE6) >= minLon && Int64(pt.longitudeE6) <= maxLon
+        }
+        if inBox(start), inBox(end) {
+            return start == end ? nil : (start, end)
+        }
+
+        let y0 = Double(start.latitudeE6)
+        let x0 = Double(start.longitudeE6)
+        let dy = Double(end.latitudeE6) - y0
+        let dx = Double(end.longitudeE6) - x0
+        var t0 = 0.0
+        var t1 = 1.0
+        let edges: [(Double, Double)] = [
+            (-dx, x0 - Double(minLon)),
+            (dx, Double(maxLon) - x0),
+            (-dy, y0 - Double(minLat)),
+            (dy, Double(maxLat) - y0),
+        ]
+        for (p, q) in edges {
+            if p == 0 {
+                if q < 0 { return nil }
+            } else {
+                let r = q / p
+                if p < 0 {
+                    if r > t1 { return nil }
+                    if r > t0 { t0 = r }
+                } else {
+                    if r < t0 { return nil }
+                    if r < t1 { t1 = r }
+                }
+            }
+        }
+        let c0 = t0 <= 0 ? start : OfflineMapPointE6(
+            latitudeE6: Int32(max(Double(minLat), min(Double(maxLat), (y0 + t0 * dy).rounded()))),
+            longitudeE6: Int32(max(Double(minLon), min(Double(maxLon), (x0 + t0 * dx).rounded())))
+        )
+        let c1 = t1 >= 1 ? end : OfflineMapPointE6(
+            latitudeE6: Int32(max(Double(minLat), min(Double(maxLat), (y0 + t1 * dy).rounded()))),
+            longitudeE6: Int32(max(Double(minLon), min(Double(maxLon), (x0 + t1 * dx).rounded())))
+        )
+        return c0 == c1 ? nil : (c0, c1)
+    }
+
     private static func clippedRuns(
         _ road: OfflineMapRoad,
         origin: OfflineMapPointE6,
@@ -261,9 +337,21 @@ struct InMemoryOfflineMapSceneIndex: OfflineMapSceneQuerying {
         for index in 1 ..< road.points.count {
             let start = road.points[index - 1]
             let end = road.points[index]
-            if segmentDistanceM(origin, start, end) <= radiusM {
-                if run.isEmpty { run.append(start) }
-                if run.last != end { run.append(end) }
+            if segmentDistanceM(origin, start, end) <= radiusM,
+               let (clippedStart, clippedEnd) = clipSegmentToBleBox(start, end, origin: origin)
+            {
+                if run.last == clippedStart {
+                    run.append(clippedEnd)
+                } else {
+                    if run.count >= 2 {
+                        result.append(OfflineMapRoad(
+                            osmWayID: road.osmWayID,
+                            roadClass: road.roadClass,
+                            points: run
+                        ))
+                    }
+                    run = [clippedStart, clippedEnd]
+                }
             } else if run.count >= 2 {
                 result.append(OfflineMapRoad(
                     osmWayID: road.osmWayID,
